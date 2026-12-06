@@ -8,3 +8,4 @@
 | [ADR-0002](0002-shared-event-log-storage.md) | 基于 PostgreSQL 的共享不可变事件日志与 Checkpoint 模型 | Accepted | 全局 |
 | [ADR-0003](0003-phase1-postgres-schema-and-lease-state-machine.md) | Phase 1 核心数据表结构、租约状态机与统一工具恢复契约 | Accepted | Phase 1 / Weeks 1–4 |
 | [ADR-0004](0004-runtime-go-package-and-recovery-engine.md) | Runtime Go 包结构、事务存储接口与故障注入测试架构 | Accepted | Phase 1 / Weeks 1–4 |
+| [ADR-0005](0005-atomic-tool-claim-lease-cancel-and-boundary-sanitization.md) | 工具原子认领、丢租取消传播与持久化边界白名单脱敏 | Accepted | Phase 1 / Weeks 1–4 |
