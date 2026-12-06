@@ -49,9 +49,9 @@
 - [x] 实现“时间旅行调试”后端接口与前端交互：首版仅在明确 `Checkpoint` 边界开放 Fork，加载该步执行前快照并修改参数派生新 `run`，显式提示分叉点后将被重执行的副作用工具（已在 HTTP API + PostgreSQL 16 端到端实测通过）
 
 ### Phase 3（Weeks 9–12）：故障注入验收与评测闭环（`eval/` + 全链路）
-- [ ] **故障注入测试 2**：模拟下游返回 HTTP 429 / 瞬时 5xx，验证指数退避 + Jitter 重试、事件记录及退避期间不阻塞其他任务
-- [ ] **故障注入测试 3**：模拟 MCP/外部工具超时，验证 Context 取消传播与错误事件落盘
-- [ ] **故障注入测试 4**：模拟人工审批挂起 24 小时，验证 Worker 资源立即释放、审批回调后恢复执行
-- [ ] **故障注入测试 5**：模拟上游/工具重复回调，验证业务状态与外部副作用的幂等处理
-- [ ] 建设 30~50 条真实业务 Case 的评测数据集（Python），接入规则校验 + LLM-as-a-Judge（严格遵循租户隔离与脱敏白名单）
-- [ ] 在 UI 中按“分叉点后增量对比 + 端到端等效全量”双口径展示不同版本/Fork 分支的准确率、耗时与 Token 成本 Diff（标注模型/Prompt/计价版本）
+- [x] **故障注入测试 2**：模拟下游返回 HTTP 429 / 瞬时 5xx，验证指数退避 + Jitter 重试、事件记录及退避期间不阻塞其他任务（`TestPhase3Fault2_HTTP429BackoffDoesNotBlockOtherWorkers` 通过）
+- [x] **故障注入测试 3**：模拟 MCP/外部工具超时，验证 Context 取消传播与错误事件落盘（`TestPhase3Fault3_ToolTimeoutCancellationPersistsAndReleasesWorker` 通过）
+- [x] **故障注入测试 4**：模拟人工审批挂起 24 小时，验证 Worker 资源立即释放、审批回调后恢复执行（`TestPhase3Fault4_ApprovalSuspension24hReleasesWorkerAndResumes` 通过）
+- [x] **故障注入测试 5**：模拟上游/工具重复回调，验证业务状态与外部副作用的幂等处理（`TestPhase3Fault5_DuplicateSubmitAndDuplicateApprovalCallbackIdempotent` 与 PG16 `TestPostgresIntegration_ApprovalSuspensionIdempotentAndEvalReports` 通过）
+- [x] 建设 30~50 条真实业务 Case 的评测数据集（Python），接入规则校验 + LLM-as-a-Judge（严格遵循租户隔离与脱敏白名单；35 条 Case 集与 5 项 Python 单测通过，并已打通控制面 `POST /v1/eval-reports` 实测）
+- [x] 在 UI 中按“分叉点后增量对比 + 端到端等效全量”双口径展示不同版本/Fork 分支的准确率、耗时与 Token 成本 Diff（标注模型/Prompt/计价版本；`console/` 已集成 `Version Diff` 与 `Eval Reports` 视图并通过 `tsc` + `vite build`）
