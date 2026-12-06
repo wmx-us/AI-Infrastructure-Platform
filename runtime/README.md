@@ -43,4 +43,5 @@ go run ./cmd/runtime migrate --dir migrations
 go run ./cmd/runtime enqueue --tenant demo --task-type demo_echo --idempotency-key demo-1 --input '{"issue":"test","order_id":9007199254740993}'
 go run ./cmd/runtime worker --once --prefix cli-worker --task-types demo_echo
 go run ./cmd/runtime inspect --run-id <RUN_ID>
+go run ./cmd/runtime serve --addr :8080 --with-demo-worker
 ```

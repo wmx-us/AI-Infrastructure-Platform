@@ -43,10 +43,10 @@
   - 延迟回执：模拟建单成功 → 返回 5xx → 首次查空 → 随后查到回执，验证下游始终只有 1 张工单（已在内存与 PostgreSQL 16 实测通过）
 
 ### Phase 2（Weeks 5–8）：可观测性与时间旅行（`console/` + `runtime/`）
-- [ ] 在运行时注入 OpenTelemetry GenAI 语义规范埋点（`TraceID`、Span、耗时、Token、异常、模型/Prompt/计价版本）
-- [ ] 明确查看 Trace/快照、触发 Fork 与导出评测数据的服务端租户/角色权限校验及敏感字段脱敏白名单
-- [ ] 实现前端执行链路树视图（Timeline / DAG），呈现多步 Agent 推理、Worker 交接与工具调用过程
-- [ ] 实现“时间旅行调试”后端接口与前端交互：首版仅在明确 `Checkpoint` 边界开放 Fork，加载该步执行前快照并修改参数派生新 `run`，显式提示分叉点后将被重执行的副作用工具
+- [x] 在运行时注入 OpenTelemetry GenAI 语义规范埋点（`TraceID`、Span、耗时、Token、异常、模型/Prompt/计价版本）
+- [x] 明确查看 Trace/快照、触发 Fork 与导出评测数据的服务端租户/角色权限校验及敏感字段脱敏白名单
+- [x] 实现前端执行链路树视图（Timeline / DAG），呈现多步 Agent 推理、Worker 交接与工具调用过程（已完成 TS/React 实现与 `tsc` + `vite build` 打包验证）
+- [x] 实现“时间旅行调试”后端接口与前端交互：首版仅在明确 `Checkpoint` 边界开放 Fork，加载该步执行前快照并修改参数派生新 `run`，显式提示分叉点后将被重执行的副作用工具（已在 HTTP API + PostgreSQL 16 端到端实测通过）
 
 ### Phase 3（Weeks 9–12）：故障注入验收与评测闭环（`eval/` + 全链路）
 - [ ] **故障注入测试 2**：模拟下游返回 HTTP 429 / 瞬时 5xx，验证指数退避 + Jitter 重试、事件记录及退避期间不阻塞其他任务
