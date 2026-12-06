@@ -316,7 +316,7 @@ func (s *Store) ClaimOrLoadToolCall(ctx context.Context, req store.ClaimToolCall
 		return &store.ToolClaimResult{
 			Status:       store.ToolClaimCompleted,
 			StartedEvent: startedEv,
-			Receipt:      extractReceipt(completedEv.Payload),
+			Receipt:      domain.ExtractReceipt(completedEv.Payload),
 			LastEventSeq: lastSeq,
 		}, nil
 	}
@@ -672,16 +672,6 @@ func queryLatestCheckpoint(ctx context.Context, q interface {
 		return nil, err
 	}
 	return &c, nil
-}
-
-func extractReceipt(payload json.RawMessage) map[string]any {
-	var wrapper struct {
-		Receipt map[string]any `json:"receipt"`
-	}
-	if err := json.Unmarshal(payload, &wrapper); err == nil {
-		return wrapper.Receipt
-	}
-	return nil
 }
 
 func scanRun(row *sql.Row) (domain.Run, error) {

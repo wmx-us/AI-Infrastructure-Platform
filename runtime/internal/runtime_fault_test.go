@@ -454,6 +454,24 @@ func TestSanitization_Preserves64BitIntegersAndRejectsMalformedJSON(t *testing.T
 		!strings.Contains(string(ckpts[0].PendingWrites), "9007199254740993") {
 		t.Fatalf("64-bit integer precision lost in checkpoint: snap=%s pw=%s", ckpts[0].StateSnapshot, ckpts[0].PendingWrites)
 	}
+
+	// Replaying the completed tool call must also preserve 64-bit integer precision in Receipt.
+	claim, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID:          run.ID,
+		WorkerID:       "worker-1",
+		FencingToken:   acq.FencingToken,
+		StepName:       "step1",
+		ToolName:       "t",
+		Capability:     domain.ToolCapabilityIdempotent,
+		IdempotencyKey: "k-big",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayedJSON, _ := json.Marshal(claim.Receipt)
+	if !strings.Contains(string(replayedJSON), "9007199254740993") {
+		t.Fatalf("64-bit integer precision lost on receipt replay: %s", replayedJSON)
+	}
 }
 
 func TestWorkerPool_LeaseLostCancelsHandlerContext(t *testing.T) {

@@ -234,7 +234,7 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 			return &store.ToolClaimResult{
 				Status:       store.ToolClaimCompleted,
 				StartedEvent: startedEv,
-				Receipt:      extractReceipt(ev.Payload),
+				Receipt:      domain.ExtractReceipt(ev.Payload),
 				LastEventSeq: run.LastEventSeq,
 			}, nil
 		}
@@ -464,16 +464,6 @@ func hasToolEvent(evs []domain.Event, key string, evType domain.EventType) bool 
 		}
 	}
 	return false
-}
-
-func extractReceipt(payload json.RawMessage) map[string]any {
-	var wrapper struct {
-		Receipt map[string]any `json:"receipt"`
-	}
-	if err := json.Unmarshal(payload, &wrapper); err == nil {
-		return wrapper.Receipt
-	}
-	return nil
 }
 
 func cloneRun(r domain.Run) domain.Run {

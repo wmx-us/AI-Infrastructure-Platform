@@ -153,6 +153,23 @@ func SanitizeErrorMessage(msg string) string {
 	return out
 }
 
+// ExtractReceipt decodes the "receipt" object from a tool_call_completed event payload
+// using UseNumber so 64-bit integer IDs are preserved across replay.
+func ExtractReceipt(payload json.RawMessage) map[string]any {
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return nil
+	}
+	var wrapper struct {
+		Receipt map[string]any `json:"receipt"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	if err := dec.Decode(&wrapper); err == nil {
+		return wrapper.Receipt
+	}
+	return nil
+}
+
 // RedactPayload returns a copy of a JSON object map with sensitive keys and inline secrets masked.
 func RedactPayload(raw map[string]any) json.RawMessage {
 	if raw == nil {
