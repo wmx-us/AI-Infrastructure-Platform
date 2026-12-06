@@ -12,13 +12,19 @@ import { parseJsonLossless, serializeWithRawJsonField } from './jsonPrecision.ts
 const API_BASE = (import.meta as { env?: { VITE_API_BASE?: string } }).env?.VITE_API_BASE ?? '';
 
 async function request<T>(path: string, auth: AuthContext, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Tenant-ID': auth.tenantId,
+    'X-Role': auth.role,
+    'X-Subject': auth.subject,
+  };
+  if (auth.bearerToken && auth.bearerToken.trim()) {
+    headers['Authorization'] = `Bearer ${auth.bearerToken.trim()}`;
+  }
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
-      'Content-Type': 'application/json',
-      'X-Tenant-ID': auth.tenantId,
-      'X-Role': auth.role,
-      'X-Subject': auth.subject,
+      ...headers,
       ...(init?.headers ?? {}),
     },
   });
@@ -40,8 +46,9 @@ async function request<T>(path: string, auth: AuthContext, init?: RequestInit): 
   return data as T;
 }
 
-export async function listRuns(auth: AuthContext): Promise<Run[]> {
-  const data = await request<{ runs: Run[] | null }>('/v1/runs?limit=50', auth);
+export async function listRuns(auth: AuthContext, traceId?: string): Promise<Run[]> {
+  const qs = traceId && traceId.trim() ? `?limit=50&trace_id=${encodeURIComponent(traceId.trim())}` : '?limit=50';
+  const data = await request<{ runs: Run[] | null }>(`/v1/runs${qs}`, auth);
   return data.runs ?? [];
 }
 

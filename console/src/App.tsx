@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listEvalReports, listRuns } from './api';
+import { stringifyJsonLossless } from './jsonPrecision';
 import { buildSpanTreeRows } from './spanTree';
 import type {
   AuthContext,
@@ -25,9 +26,12 @@ export default function App() {
     tenantId: 'default-tenant',
     role: 'operator',
     subject: 'console-dev',
+    bearerToken: '',
   });
   const [runs, setRuns] = useState<Run[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
+  const [traceFilter, setTraceFilter] = useState<string>('');
+  const [refreshSeq, setRefreshSeq] = useState<number>(0);
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
   const [activeTab, setActiveTab] = useState<'timeline' | 'events' | 'checkpoints' | 'diff' | 'eval'>('timeline');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -50,11 +54,13 @@ export default function App() {
   const [diffResult, setDiffResult] = useState<RunDiffResult | null>(null);
 
   const canFork = auth.role === 'operator' || auth.role === 'admin';
+  const canViewCheckpoints = auth.role === 'operator' || auth.role === 'admin';
 
-  async function refreshRuns(preferredId?: string, preferredCompareId?: string) {
+  async function refreshRuns(preferredId?: string, preferredCompareId?: string, traceOverride?: string) {
     try {
       setErrorMsg('');
-      const [list, reports] = await Promise.all([listRuns(auth), listEvalReports(auth).catch(() => [])]);
+      const activeTrace = traceOverride !== undefined ? traceOverride : traceFilter;
+      const [list, reports] = await Promise.all([listRuns(auth, activeTrace), listEvalReports(auth).catch(() => [])]);
       setRuns(list);
       setEvalReports(reports);
       const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
@@ -66,7 +72,11 @@ export default function App() {
         }
         return list.find((r) => r.ID !== nextId)?.ID ?? '';
       });
+      setRefreshSeq((n) => n + 1);
     } catch (err) {
+      setRuns([]);
+      setDetail(null);
+      setDiffResult(null);
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   }
@@ -74,7 +84,7 @@ export default function App() {
   useEffect(() => {
     void refreshRuns();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth.tenantId, auth.role]);
+  }, [auth.tenantId, auth.role, auth.bearerToken]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -91,13 +101,15 @@ export default function App() {
       })
       .catch((err) => {
         if (!cancelled) {
+          setDetail(null);
+          setDiffResult(null);
           setErrorMsg(err instanceof Error ? err.message : String(err));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [auth, selectedId]);
+  }, [auth, selectedId, refreshSeq]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -180,7 +192,7 @@ export default function App() {
       });
       setForkTargetCkpt(null);
       setForkPreview(null);
-      await refreshRuns(forked.ID, parentId);
+      await refreshRuns(parentId, forked.ID);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -224,6 +236,16 @@ export default function App() {
               <option value="admin">admin</option>
             </select>
           </label>
+          <label className="muted">
+            Bearer:{' '}
+            <input
+              type="password"
+              placeholder="optional HMAC token"
+              value={auth.bearerToken ?? ''}
+              onChange={(e) => setAuth((a) => ({ ...a, bearerToken: e.target.value }))}
+              style={{ width: 130 }}
+            />
+          </label>
           <button className="secondary" onClick={() => void refreshRuns()}>
             Refresh
           </button>
@@ -238,6 +260,20 @@ export default function App() {
           <div className="row" style={{ marginBottom: 8 }}>
             <strong>Runs ({runs.length})</strong>
             <span className="muted">{auth.tenantId}</span>
+          </div>
+          <div className="row" style={{ marginBottom: 8, gap: 4 }}>
+            <input
+              placeholder="Search TraceID..."
+              value={traceFilter}
+              onChange={(e) => setTraceFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void refreshRuns();
+              }}
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <button className="secondary" onClick={() => void refreshRuns()}>
+              Find
+            </button>
           </div>
           {runs.map((r) => (
             <div
@@ -387,7 +423,7 @@ export default function App() {
                           <td className="mono">
                             {ev.WorkerID || '-'} #{ev.FencingToken}
                           </td>
-                          <td className="mono">{JSON.stringify(ev.Payload)}</td>
+                          <td className="mono">{stringifyJsonLossless(ev.Payload)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -397,11 +433,13 @@ export default function App() {
 
               {activeTab === 'checkpoints' && (
                 <section className="card">
-                  {detail.checkpoints === null ? (
+                  {!canViewCheckpoints ? (
                     <div className="muted">
                       当前角色 <span className="mono">{auth.role}</span> 无权查看 Checkpoint 快照（仅{' '}
                       <span className="mono">operator</span> / <span className="mono">admin</span> 可访问）。
                     </div>
+                  ) : (detail.checkpoints?.length ?? 0) === 0 ? (
+                    <div className="muted">该 Run 暂无已落盘的 Checkpoint 快照（可能尚在排队或首步未提交）。</div>
                   ) : (
                     <table>
                       <thead>
@@ -413,11 +451,11 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {detail.checkpoints.map((ck) => (
+                        {(detail.checkpoints ?? []).map((ck) => (
                           <tr key={ck.ID}>
                             <td className="mono">{ck.StepName}</td>
                             <td className="mono">{ck.CoveredEventSeq}</td>
-                            <td className="mono">{JSON.stringify(ck.StateSnapshot)}</td>
+                            <td className="mono">{stringifyJsonLossless(ck.StateSnapshot)}</td>
                             <td>
                               <button disabled={!canFork} onClick={() => void openForkModal(ck)}>
                                 Fork From Here
@@ -604,12 +642,17 @@ export default function App() {
               <div className="warning-box">
                 <strong>副作用重放提示：</strong>
                 {forkPreview.reexecuted_side_effect_steps.length === 0 ? (
-                  <div>该分叉点之后无外部副作用工具调用。</div>
+                  forkPreview.parent_status && !['completed', 'failed', 'cancelled'].includes(forkPreview.parent_status) ? (
+                    <div>父 Run 尚处于活动状态（{forkPreview.parent_status}），分叉仍可能触发后续步骤。</div>
+                  ) : (
+                    <div>该分叉点之后无外部副作用工具调用。</div>
+                  )
                 ) : (
                   <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
-                    {forkPreview.reexecuted_side_effect_steps.map((s) => (
-                      <li key={s.seq} className="mono">
-                        seq={s.seq} · {s.step_name} · {s.tool_name} ({s.capability})
+                    {forkPreview.reexecuted_side_effect_steps.map((s, idx) => (
+                      <li key={`${s.seq}-${idx}`} className="mono">
+                        {s.predicted ? '[predicted] ' : `seq=${s.seq} · `}
+                        {s.step_name} · {s.tool_name} ({s.capability}) key={s.idempotency_key}
                       </li>
                     ))}
                   </ul>

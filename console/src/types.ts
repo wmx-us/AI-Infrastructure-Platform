@@ -6,6 +6,7 @@ export interface AuthContext {
   tenantId: string;
   role: Role;
   subject: string;
+  bearerToken?: string;
 }
 
 export interface Run {
@@ -96,10 +97,12 @@ export interface SideEffectStepPreview {
   tool_name: string;
   capability: string;
   idempotency_key: string;
+  predicted?: boolean;
 }
 
 export interface ForkPreviewResult {
   parent_run_id: string;
+  parent_status?: string;
   checkpoint_id: string;
   step_name: string;
   covered_event_seq: number;

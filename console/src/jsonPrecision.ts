@@ -2,6 +2,198 @@ const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER);
 
 /**
+ * Recursive-descent RFC-8259 JSON parser that decodes integers outside
+ * [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER] as native BigInt values
+ * instead of rounding them through IEEE-754 float64 or converting them to strings.
+ */
+export function parseJsonLossless<T>(rawJson: string): T {
+  let pos = 0;
+  const n = rawJson.length;
+
+  function skipWS() {
+    while (pos < n && (rawJson[pos] === ' ' || rawJson[pos] === '\t' || rawJson[pos] === '\n' || rawJson[pos] === '\r')) {
+      pos++;
+    }
+  }
+
+  function parseValue(): unknown {
+    skipWS();
+    if (pos >= n) throw new SyntaxError('Unexpected end of JSON input');
+    const ch = rawJson[pos];
+    if (ch === '{') return parseObject();
+    if (ch === '[') return parseArray();
+    if (ch === '"') return parseString();
+    if (ch === 't') {
+      if (rawJson.startsWith('true', pos)) {
+        pos += 4;
+        return true;
+      }
+      throw new SyntaxError(`Unexpected token at position ${pos}`);
+    }
+    if (ch === 'f') {
+      if (rawJson.startsWith('false', pos)) {
+        pos += 5;
+        return false;
+      }
+      throw new SyntaxError(`Unexpected token at position ${pos}`);
+    }
+    if (ch === 'n') {
+      if (rawJson.startsWith('null', pos)) {
+        pos += 4;
+        return null;
+      }
+      throw new SyntaxError(`Unexpected token at position ${pos}`);
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+    throw new SyntaxError(`Unexpected character ${JSON.stringify(ch)} at position ${pos}`);
+  }
+
+  function parseString(): string {
+    // Let standard JSON.parse decode escaped unicode/control sequences accurately.
+    const start = pos;
+    pos++; // skip opening '"'
+    while (pos < n) {
+      const c = rawJson[pos];
+      if (c === '\\') {
+        pos += 2;
+        continue;
+      }
+      if (c === '"') {
+        pos++;
+        return JSON.parse(rawJson.slice(start, pos)) as string;
+      }
+      pos++;
+    }
+    throw new SyntaxError(`Unterminated string starting at position ${start}`);
+  }
+
+  function parseNumber(): number | bigint {
+    const start = pos;
+    if (rawJson[pos] === '-') pos++;
+    const digitStart = pos;
+    if (pos >= n || rawJson[pos] < '0' || rawJson[pos] > '9') {
+      throw new SyntaxError(`Invalid number at position ${start}`);
+    }
+    if (rawJson[pos] === '0') {
+      pos++;
+    } else {
+      while (pos < n && rawJson[pos] >= '0' && rawJson[pos] <= '9') pos++;
+    }
+    let isFloat = false;
+    if (pos < n && rawJson[pos] === '.') {
+      isFloat = true;
+      pos++;
+      if (pos >= n || rawJson[pos] < '0' || rawJson[pos] > '9') {
+        throw new SyntaxError(`Invalid fraction in number at position ${start}`);
+      }
+      while (pos < n && rawJson[pos] >= '0' && rawJson[pos] <= '9') pos++;
+    }
+    if (pos < n && (rawJson[pos] === 'e' || rawJson[pos] === 'E')) {
+      isFloat = true;
+      pos++;
+      if (pos < n && (rawJson[pos] === '+' || rawJson[pos] === '-')) pos++;
+      if (pos >= n || rawJson[pos] < '0' || rawJson[pos] > '9') {
+        throw new SyntaxError(`Invalid exponent in number at position ${start}`);
+      }
+      while (pos < n && rawJson[pos] >= '0' && rawJson[pos] <= '9') pos++;
+    }
+
+    const token = rawJson.slice(start, pos);
+    if (!isFloat && pos - digitStart >= 16) {
+      const big = BigInt(token);
+      if (big > MAX_SAFE || big < MIN_SAFE) {
+        return big;
+      }
+    }
+    return Number(token);
+  }
+
+  function parseArray(): unknown[] {
+    pos++; // skip '['
+    skipWS();
+    const arr: unknown[] = [];
+    if (rawJson[pos] === ']') {
+      pos++;
+      return arr;
+    }
+    while (true) {
+      arr.push(parseValue());
+      skipWS();
+      if (rawJson[pos] === ',') {
+        pos++;
+        continue;
+      }
+      if (rawJson[pos] === ']') {
+        pos++;
+        return arr;
+      }
+      throw new SyntaxError(`Expected ',' or ']' at position ${pos}`);
+    }
+  }
+
+  function parseObject(): Record<string, unknown> {
+    pos++; // skip '{'
+    skipWS();
+    const obj: Record<string, unknown> = {};
+    if (rawJson[pos] === '}') {
+      pos++;
+      return obj;
+    }
+    while (true) {
+      skipWS();
+      if (rawJson[pos] !== '"') {
+        throw new SyntaxError(`Expected object key string at position ${pos}`);
+      }
+      const key = parseString();
+      skipWS();
+      if (rawJson[pos] !== ':') {
+        throw new SyntaxError(`Expected ':' after key at position ${pos}`);
+      }
+      pos++;
+      obj[key] = parseValue();
+      skipWS();
+      if (rawJson[pos] === ',') {
+        pos++;
+        continue;
+      }
+      if (rawJson[pos] === '}') {
+        pos++;
+        return obj;
+      }
+      throw new SyntaxError(`Expected ',' or '}' at position ${pos}`);
+    }
+  }
+
+  const result = parseValue();
+  skipWS();
+  if (pos !== n) {
+    throw new SyntaxError(`Unexpected trailing token at position ${pos}`);
+  }
+  return result as T;
+}
+
+/**
+ * Serializes any JSON value including BigInt into RFC-8259 JSON, emitting BigInt
+ * fields as bare numeric integer tokens (never quotes).
+ */
+export function stringifyJsonLossless(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'bigint') return value.toString();
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : stringifyJsonLossless(item))).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const parts: string[] = [];
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      parts.push(`${JSON.stringify(k)}:${stringifyJsonLossless(v)}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
  * Validates that rawText is a strict RFC-8259 JSON object literal and returns
  * its trimmed source string without passing integers through JS Number.
  */
@@ -12,7 +204,7 @@ export function validateJsonObjectLiteral(rawText: string): string {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = parseJsonLossless<unknown>(trimmed);
   } catch (err) {
     throw new Error(`Invalid JSON object: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -33,84 +225,7 @@ export function serializeWithRawJsonField(
   rawJsonObjectText: string
 ): string {
   const validObjLiteral = validateJsonObjectLiteral(rawJsonObjectText);
-  const entries = Object.entries(envelope).map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`);
+  const entries = Object.entries(envelope).map(([k, v]) => `${JSON.stringify(k)}:${stringifyJsonLossless(v)}`);
   entries.push(`${JSON.stringify(fieldName)}:${validObjLiteral}`);
   return `{${entries.join(',')}}`;
-}
-
-/**
- * Scans a raw JSON text and quotes any integer token whose numeric magnitude
- * exceeds Number.MAX_SAFE_INTEGER (outside string literals), preventing silent
- * precision loss when decoding API responses via JSON.parse.
- */
-export function quoteUnsafeIntegersInJson(rawJson: string): string {
-  if (!rawJson) return rawJson;
-  let out = '';
-  let i = 0;
-  const n = rawJson.length;
-
-  while (i < n) {
-    const ch = rawJson[i];
-    if (ch === '"') {
-      // Copy full string literal verbatim, preserving escapes.
-      const start = i;
-      i++;
-      while (i < n) {
-        const c = rawJson[i];
-        if (c === '\\') {
-          i += 2;
-          continue;
-        }
-        if (c === '"') {
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += rawJson.slice(start, i);
-      continue;
-    }
-
-    const prev = i > 0 ? rawJson[i - 1] : '';
-    const isNumStart =
-      (ch === '-' || (ch >= '0' && ch <= '9')) &&
-      (prev === '' || '[:,[\t\n\r '.includes(prev));
-
-    if (isNumStart) {
-      let j = i;
-      if (rawJson[j] === '-') j++;
-      const digitStart = j;
-      while (j < n && rawJson[j] >= '0' && rawJson[j] <= '9') {
-        j++;
-      }
-      const next = j < n ? rawJson[j] : '';
-      const isPureInteger =
-        j > digitStart && next !== '.' && next !== 'e' && next !== 'E';
-
-      if (isPureInteger) {
-        const token = rawJson.slice(i, j);
-        // Only integers with >= 16 digits can exceed MAX_SAFE_INTEGER (9007199254740991).
-        if (j - digitStart >= 16) {
-          const val = BigInt(token);
-          if (val > MAX_SAFE || val < MIN_SAFE) {
-            out += `"${token}"`;
-            i = j;
-            continue;
-          }
-        }
-      }
-      out += rawJson.slice(i, j);
-      i = j;
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-export function parseJsonLossless<T>(rawJson: string): T {
-  const safeJson = quoteUnsafeIntegersInJson(rawJson);
-  return JSON.parse(safeJson) as T;
 }

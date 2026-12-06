@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 
 import {
   parseJsonLossless,
-  quoteUnsafeIntegersInJson,
   serializeWithRawJsonField,
+  stringifyJsonLossless,
   validateJsonObjectLiteral,
 } from '../src/jsonPrecision.ts';
 import { buildSpanTreeRows } from '../src/spanTree.ts';
-import { createDemoRun, forkRun, getRunDetail } from '../src/api.ts';
+import { createDemoRun, forkRun, getRunDetail, listRuns } from '../src/api.ts';
 
 test('validateJsonObjectLiteral and serializeWithRawJsonField preserve 64-bit integers verbatim', () => {
   const raw = serializeWithRawJsonField(
@@ -24,26 +24,27 @@ test('validateJsonObjectLiteral and serializeWithRawJsonField preserve 64-bit in
   assert.throws(() => validateJsonObjectLiteral('{"bad": }'));
 });
 
-test('parseJsonLossless quotes unsafe 64-bit integer literals without corrupting safe numbers or strings', () => {
+test('parseJsonLossless decodes unsafe 64-bit integer literals as BigInt and stringifyJsonLossless emits unquoted integers', () => {
   const rawResponse =
     '{"id":9007199254740993,"safe":9007199254740991,"neg":-9007199254740993,"note":"keep 9007199254740993 inside string","flt":1.25}';
-  const quoted = quoteUnsafeIntegersInJson(rawResponse);
-  assert.match(quoted, /"note":"keep 9007199254740993 inside string"/);
   const parsed = parseJsonLossless(rawResponse);
-  assert.equal(parsed.id, '9007199254740993');
-  assert.equal(parsed.neg, '-9007199254740993');
+  assert.equal(parsed.id, 9007199254740993n);
+  assert.equal(parsed.neg, -9007199254740993n);
   assert.equal(parsed.safe, 9007199254740991);
   assert.equal(parsed.note, 'keep 9007199254740993 inside string');
   assert.equal(parsed.flt, 1.25);
+
+  // Copying snapshot and modifying an adjacent field preserves order_id as numeric literal (NOT string).
+  const copied = stringifyJsonLossless({ ...parsed, note: 'edited-adjacent' });
+  assert.ok(copied.includes('"id":9007199254740993,'), copied);
+  assert.ok(!copied.includes('"9007199254740993",'), copied);
 });
 
-test('api client createDemoRun, forkRun, and getRunDetail preserve 64-bit IDs and fork idempotency_key', async () => {
-  const capturedBodies = [];
+test('api client createDemoRun, forkRun, listRuns and getRunDetail preserve BigInt IDs, trace_id and Bearer token', async () => {
+  const captured = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    if (init?.body) {
-      capturedBodies.push({ url, body: String(init.body) });
-    }
+    captured.push({ url: String(url), headers: init?.headers ?? {}, body: init?.body ? String(init.body) : '' });
     if (String(url).endsWith('/v1/runs') && init?.method === 'POST') {
       return new Response(
         JSON.stringify({
@@ -60,6 +61,9 @@ test('api client createDemoRun, forkRun, and getRunDetail preserve 64-bit IDs an
         { status: 201 }
       );
     }
+    if (String(url).includes('trace_id=')) {
+      return new Response(JSON.stringify({ runs: [] }), { status: 200 });
+    }
     return new Response(
       '{"run":{"ID":"r1","TenantID":"t1","InputPayload":{"order_id":9007199254740993}},"events":[],"spans":[],"checkpoints":[]}',
       { status: 200 }
@@ -67,7 +71,7 @@ test('api client createDemoRun, forkRun, and getRunDetail preserve 64-bit IDs an
   };
 
   try {
-    const auth = { tenantId: 't1', role: 'operator', subject: 'u1' };
+    const auth = { tenantId: 't1', role: 'operator', subject: 'u1', bearerToken: 'tok-abc' };
     await createDemoRun(auth, {
       modelId: 'gpt-4.1-mini',
       promptVersion: 'v1',
@@ -82,13 +86,15 @@ test('api client createDemoRun, forkRun, and getRunDetail preserve 64-bit IDs an
       idempotencyKey: 'idem-fork-123',
     });
     const detail = await getRunDetail(auth, 'r1');
+    await listRuns(auth, 'trace-lookup-9');
 
-    assert.equal(capturedBodies.length, 2);
-    assert.ok(capturedBodies[0].body.includes('9007199254740993'), capturedBodies[0].body);
-    assert.ok(!capturedBodies[0].body.includes('9007199254740992'), capturedBodies[0].body);
-    assert.ok(capturedBodies[1].body.includes('9007199254740995'), capturedBodies[1].body);
-    assert.ok(capturedBodies[1].body.includes('"idempotency_key":"idem-fork-123"'), capturedBodies[1].body);
-    assert.equal(detail.run.InputPayload?.order_id, '9007199254740993');
+    assert.equal(captured[0].headers.Authorization, 'Bearer tok-abc');
+    assert.ok(captured[0].body.includes('9007199254740993'), captured[0].body);
+    assert.ok(!captured[0].body.includes('9007199254740992'), captured[0].body);
+    assert.ok(captured[1].body.includes('9007199254740995'), captured[1].body);
+    assert.ok(captured[1].body.includes('"idempotency_key":"idem-fork-123"'), captured[1].body);
+    assert.equal(detail.run.InputPayload?.order_id, 9007199254740993n);
+    assert.ok(captured[3].url.includes('trace_id=trace-lookup-9'), captured[3].url);
   } finally {
     globalThis.fetch = origFetch;
   }
