@@ -1,0 +1,540 @@
+import { useEffect, useMemo, useState } from 'react';
+import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listRuns } from './api';
+import type {
+  AuthContext,
+  CheckpointRecord,
+  ForkPreviewResult,
+  ForkSideEffectMode,
+  Role,
+  Run,
+  RunDetailResponse,
+  RunDiffResult,
+} from './types';
+
+export default function App() {
+  const [auth, setAuth] = useState<AuthContext>({
+    tenantId: 'default-tenant',
+    role: 'operator',
+    subject: 'console-dev',
+  });
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [detail, setDetail] = useState<RunDetailResponse | null>(null);
+  const [activeTab, setActiveTab] = useState<'timeline' | 'events' | 'checkpoints' | 'diff'>('timeline');
+  const [errorMsg, setErrorMsg] = useState<string>('');
+
+  // Fork modal state
+  const [forkTargetCkpt, setForkTargetCkpt] = useState<CheckpointRecord | null>(null);
+  const [forkPreview, setForkPreview] = useState<ForkPreviewResult | null>(null);
+  const [forkMode, setForkMode] = useState<ForkSideEffectMode>('new_operation');
+  const [forkModel, setForkModel] = useState('gpt-4.1');
+  const [forkPromptVer, setForkPromptVer] = useState('v2');
+  const [forkOverrides, setForkOverrides] = useState('{"prompt":"refined prompt"}');
+
+  // Diff state
+  const [compareRunId, setCompareRunId] = useState<string>('');
+  const [diffResult, setDiffResult] = useState<RunDiffResult | null>(null);
+
+  const canFork = auth.role === 'operator' || auth.role === 'admin';
+
+  async function refreshRuns(preferredId?: string) {
+    try {
+      setErrorMsg('');
+      const list = await listRuns(auth);
+      setRuns(list);
+      const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
+      setSelectedId(nextId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  useEffect(() => {
+    void refreshRuns();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.tenantId, auth.role]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    getRunDetail(auth, selectedId)
+      .then((res) => {
+        if (!cancelled) {
+          setDetail(res);
+          setErrorMsg('');
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth, selectedId]);
+
+  const maxSpanDuration = useMemo(() => {
+    const spans = detail?.spans ?? [];
+    return spans.reduce((m, s) => Math.max(m, s.DurationMs), 1);
+  }, [detail]);
+
+  async function handleCreateDemo() {
+    try {
+      setErrorMsg('');
+      const created = await createDemoRun(auth, {
+        modelId: 'gpt-4.1-mini',
+        promptVersion: 'v1',
+        inputJson: '{"task":"demo","order_id":9007199254740993}',
+      });
+      await refreshRuns(created.ID);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function openForkModal(ckpt: CheckpointRecord) {
+    if (!detail) return;
+    setForkTargetCkpt(ckpt);
+    setForkPreview(null);
+    setForkModel(detail.run.ModelID || 'gpt-4.1');
+    setForkPromptVer(detail.run.PromptVersion ? `${detail.run.PromptVersion}-fork` : 'v2');
+    try {
+      const preview = await getForkPreview(auth, detail.run.ID, ckpt.ID);
+      setForkPreview(preview);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function submitFork() {
+    if (!detail || !forkTargetCkpt) return;
+    try {
+      setErrorMsg('');
+      const forked = await forkRun(auth, detail.run.ID, {
+        checkpointId: forkTargetCkpt.ID,
+        forkSideEffectMode: forkMode,
+        modelId: forkModel,
+        promptVersion: forkPromptVer,
+        overridesJson: forkOverrides,
+      });
+      setForkTargetCkpt(null);
+      setCompareRunId(forked.ID);
+      await refreshRuns(forked.ID);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function runDiff() {
+    if (!selectedId || !compareRunId) return;
+    try {
+      setErrorMsg('');
+      const res = await diffRuns(auth, selectedId, compareRunId);
+      setDiffResult(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return (
+    <div>
+      <header className="topbar">
+        <h1>AI Infra Console — OTel Observability & Time-Travel</h1>
+        <div className="controls">
+          <label className="muted">
+            Tenant:{' '}
+            <input
+              value={auth.tenantId}
+              onChange={(e) => setAuth((a) => ({ ...a, tenantId: e.target.value }))}
+              style={{ width: 120 }}
+            />
+          </label>
+          <label className="muted">
+            Role:{' '}
+            <select
+              value={auth.role}
+              onChange={(e) => setAuth((a) => ({ ...a, role: e.target.value as Role }))}
+            >
+              <option value="viewer">viewer</option>
+              <option value="operator">operator</option>
+              <option value="eval_exporter">eval_exporter</option>
+              <option value="admin">admin</option>
+            </select>
+          </label>
+          <button className="secondary" onClick={() => void refreshRuns()}>
+            Refresh
+          </button>
+          <button disabled={!canFork} onClick={() => void handleCreateDemo()}>
+            + New Demo Run
+          </button>
+        </div>
+      </header>
+
+      <div className="layout">
+        <aside className="sidebar">
+          <div className="row" style={{ marginBottom: 8 }}>
+            <strong>Runs ({runs.length})</strong>
+            <span className="muted">{auth.tenantId}</span>
+          </div>
+          {runs.map((r) => (
+            <div
+              key={r.ID}
+              className={`run-item ${r.ID === selectedId ? 'active' : ''}`}
+              onClick={() => setSelectedId(r.ID)}
+            >
+              <div className="row">
+                <span className="mono">{r.ID.slice(0, 8)}</span>
+                <span className={`badge ${r.Status}`}>{r.Status}</span>
+              </div>
+              <div className="muted" style={{ marginTop: 4 }}>
+                {r.TaskType} · {r.ModelID || 'default'} ({r.PromptVersion || '-'})
+              </div>
+              {r.ParentRunID && (
+                <div className="muted" style={{ marginTop: 3 }}>
+                  ↳ Fork of {r.ParentRunID.slice(0, 8)} ({r.ForkSideEffectMode})
+                </div>
+              )}
+            </div>
+          ))}
+        </aside>
+
+        <main className="main">
+          {errorMsg && <div className="error-box">{errorMsg}</div>}
+
+          {detail ? (
+            <>
+              <section className="card">
+                <div className="row">
+                  <div>
+                    <strong className="mono">{detail.run.ID}</strong>{' '}
+                    <span className={`badge ${detail.run.Status}`}>{detail.run.Status}</span>
+                  </div>
+                  <span className="muted mono">TraceID: {detail.run.TraceID}</span>
+                </div>
+                <div className="muted" style={{ marginTop: 6 }}>
+                  Model: {detail.run.ModelID || '-'} | Prompt: {detail.run.PromptVersion || '-'} |
+                  Pricing: {detail.run.PricingVersion || '-'} | FencingToken: {detail.run.FencingToken}
+                </div>
+              </section>
+
+              <div className="tabs">
+                <button
+                  className={activeTab === 'timeline' ? '' : 'secondary'}
+                  onClick={() => setActiveTab('timeline')}
+                >
+                  OTel Timeline ({detail.spans?.length ?? 0})
+                </button>
+                <button
+                  className={activeTab === 'events' ? '' : 'secondary'}
+                  onClick={() => setActiveTab('events')}
+                >
+                  Event Log ({detail.events?.length ?? 0})
+                </button>
+                <button
+                  className={activeTab === 'checkpoints' ? '' : 'secondary'}
+                  onClick={() => setActiveTab('checkpoints')}
+                >
+                  Checkpoints & Fork ({detail.checkpoints?.length ?? 0})
+                </button>
+                <button
+                  className={activeTab === 'diff' ? '' : 'secondary'}
+                  onClick={() => setActiveTab('diff')}
+                >
+                  Version Diff
+                </button>
+              </div>
+
+              {activeTab === 'timeline' && (
+                <section className="card">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Span</th>
+                        <th>Kind</th>
+                        <th>Step</th>
+                        <th>Tokens (in/out)</th>
+                        <th>Cost (μ$)</th>
+                        <th>Duration</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(detail.spans ?? []).map((sp) => (
+                        <tr key={sp.ID || sp.SpanID}>
+                          <td>
+                            <div className="mono">{sp.Name}</div>
+                            <span className={`badge ${sp.Status}`}>{sp.Status}</span>
+                          </td>
+                          <td>{sp.SpanKind}</td>
+                          <td className="mono">{sp.StepName || '-'}</td>
+                          <td className="mono">
+                            {sp.InputTokens} / {sp.OutputTokens}
+                          </td>
+                          <td className="mono">{sp.CostMicros}</td>
+                          <td style={{ minWidth: 140 }}>
+                            <div className="mono">{sp.DurationMs} ms</div>
+                            <div className="span-bar-wrap">
+                              <div
+                                className="span-bar"
+                                style={{ width: `${Math.max(4, (sp.DurationMs / maxSpanDuration) * 100)}%` }}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              )}
+
+              {activeTab === 'events' && (
+                <section className="card">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Seq</th>
+                        <th>Event</th>
+                        <th>Step</th>
+                        <th>Worker / Token</th>
+                        <th>Payload (Redacted)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(detail.events ?? []).map((ev) => (
+                        <tr key={ev.Seq}>
+                          <td className="mono">{ev.Seq}</td>
+                          <td className="mono">{ev.EventType}</td>
+                          <td className="mono">{ev.StepName || '-'}</td>
+                          <td className="mono">
+                            {ev.WorkerID || '-'} #{ev.FencingToken}
+                          </td>
+                          <td className="mono">{JSON.stringify(ev.Payload)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              )}
+
+              {activeTab === 'checkpoints' && (
+                <section className="card">
+                  {detail.checkpoints === null ? (
+                    <div className="muted">
+                      当前角色 <span className="mono">{auth.role}</span> 无权查看 Checkpoint 快照（仅{' '}
+                      <span className="mono">operator</span> / <span className="mono">admin</span> 可访问）。
+                    </div>
+                  ) : (
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Step (Pre-Step Boundary)</th>
+                          <th>Covered Seq</th>
+                          <th>Pre-Step Snapshot</th>
+                          <th>Time-Travel</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.checkpoints.map((ck) => (
+                          <tr key={ck.ID}>
+                            <td className="mono">{ck.StepName}</td>
+                            <td className="mono">{ck.CoveredEventSeq}</td>
+                            <td className="mono">{JSON.stringify(ck.StateSnapshot)}</td>
+                            <td>
+                              <button disabled={!canFork} onClick={() => void openForkModal(ck)}>
+                                Fork From Here
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </section>
+              )}
+
+              {activeTab === 'diff' && (
+                <section className="card">
+                  <div className="controls" style={{ marginBottom: 12 }}>
+                    <span className="muted">Base: {detail.run.ID.slice(0, 8)}</span>
+                    <span>vs</span>
+                    <select value={compareRunId} onChange={(e) => setCompareRunId(e.target.value)}>
+                      <option value="">-- Select Compare Run --</option>
+                      {runs
+                        .filter((r) => r.ID !== detail.run.ID)
+                        .map((r) => (
+                          <option key={r.ID} value={r.ID}>
+                            {r.ID.slice(0, 8)} ({r.ModelID || '-'} / {r.PromptVersion || '-'})
+                          </option>
+                        ))}
+                    </select>
+                    <button disabled={!compareRunId} onClick={() => void runDiff()}>
+                      Compute Aligned Diff
+                    </button>
+                  </div>
+
+                  {diffResult && (
+                    <div>
+                      <div style={{ marginBottom: 8 }}>
+                        Mode: <span className="badge">{diffResult.mode}</span>{' '}
+                        {diffResult.shared_checkpoint_id && (
+                          <span className="muted mono">
+                            Shared Checkpoint: {diffResult.shared_checkpoint_id.slice(0, 8)}
+                          </span>
+                        )}
+                      </div>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Scope</th>
+                            <th>Duration (ms)</th>
+                            <th>Tokens (in / out)</th>
+                            <th>Cost (μ$)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td>Base Prefix (Reused)</td>
+                            <td className="mono">{diffResult.base_prefix.duration_ms}</td>
+                            <td className="mono">
+                              {diffResult.base_prefix.input_tokens} / {diffResult.base_prefix.output_tokens}
+                            </td>
+                            <td className="mono">{diffResult.base_prefix.cost_micros}</td>
+                          </tr>
+                          <tr>
+                            <td>Base Post-Fork ({diffResult.base.model_id} / {diffResult.base.prompt_version})</td>
+                            <td className="mono">{diffResult.base_post_fork.duration_ms}</td>
+                            <td className="mono">
+                              {diffResult.base_post_fork.input_tokens} / {diffResult.base_post_fork.output_tokens}
+                            </td>
+                            <td className="mono">{diffResult.base_post_fork.cost_micros}</td>
+                          </tr>
+                          <tr>
+                            <td>
+                              Compare Post-Fork ({diffResult.compare.model_id} / {diffResult.compare.prompt_version})
+                            </td>
+                            <td className="mono">{diffResult.compare_post_fork.duration_ms}</td>
+                            <td className="mono">
+                              {diffResult.compare_post_fork.input_tokens} /{' '}
+                              {diffResult.compare_post_fork.output_tokens}
+                            </td>
+                            <td className="mono">{diffResult.compare_post_fork.cost_micros}</td>
+                          </tr>
+                          <tr>
+                            <td>
+                              <strong>Post-Fork Delta (Compare - Base)</strong>
+                            </td>
+                            <td className="mono">{diffResult.delta_post_fork.duration_ms}</td>
+                            <td className="mono">
+                              {diffResult.delta_post_fork.input_tokens} / {diffResult.delta_post_fork.output_tokens}
+                            </td>
+                            <td className="mono">{diffResult.delta_post_fork.cost_micros}</td>
+                          </tr>
+                          <tr>
+                            <td>
+                              <strong>Effective Total (Prefix + Compare Post-Fork)</strong>
+                            </td>
+                            <td className="mono">{diffResult.effective_total.duration_ms}</td>
+                            <td className="mono">
+                              {diffResult.effective_total.input_tokens} / {diffResult.effective_total.output_tokens}
+                            </td>
+                            <td className="mono">{diffResult.effective_total.cost_micros}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
+          ) : (
+            <div className="card muted">Select a run or click &ldquo;+ New Demo Run&rdquo; to inspect execution.</div>
+          )}
+        </main>
+      </div>
+
+      {forkTargetCkpt && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h3 style={{ margin: 0 }}>
+              Time-Travel Fork from <span className="mono">{forkTargetCkpt.StepName}</span>
+            </h3>
+            <div className="muted">
+              将从该步执行前快照（seq={forkTargetCkpt.CoveredEventSeq}）恢复，并重新执行分叉点之后的步骤。
+            </div>
+
+            {forkPreview && (
+              <div className="warning-box">
+                <strong>副作用重放提示：</strong>
+                {forkPreview.reexecuted_side_effect_steps.length === 0 ? (
+                  <div>该分叉点之后无外部副作用工具调用。</div>
+                ) : (
+                  <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                    {forkPreview.reexecuted_side_effect_steps.map((s) => (
+                      <li key={s.seq} className="mono">
+                        seq={s.seq} · {s.step_name} · {s.tool_name} ({s.capability})
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <label>
+              写工具幂等策略（fork_side_effect_mode）：
+              <select
+                value={forkMode}
+                onChange={(e) => setForkMode(e.target.value as ForkSideEffectMode)}
+                style={{ width: '100%', marginTop: 4 }}
+              >
+                <option value="new_operation">new_operation（基于新 Run 派生新幂等键，发起新操作）</option>
+                <option value="continue_same_operation">
+                  continue_same_operation（复用父 Run 原幂等键，继续同一业务操作）
+                </option>
+              </select>
+            </label>
+
+            <div className="row">
+              <label style={{ flex: 1 }}>
+                Model ID
+                <input
+                  value={forkModel}
+                  onChange={(e) => setForkModel(e.target.value)}
+                  style={{ width: '100%', marginTop: 4 }}
+                />
+              </label>
+              <label style={{ flex: 1 }}>
+                Prompt Version
+                <input
+                  value={forkPromptVer}
+                  onChange={(e) => setForkPromptVer(e.target.value)}
+                  style={{ width: '100%', marginTop: 4 }}
+                />
+              </label>
+            </div>
+
+            <label>
+              Input Overrides (JSON)
+              <textarea
+                rows={4}
+                value={forkOverrides}
+                onChange={(e) => setForkOverrides(e.target.value)}
+                className="mono"
+                style={{ width: '100%', marginTop: 4 }}
+              />
+            </label>
+
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="secondary" onClick={() => setForkTargetCkpt(null)}>
+                Cancel
+              </button>
+              <button onClick={() => void submitFork()}>Confirm & Launch Fork</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

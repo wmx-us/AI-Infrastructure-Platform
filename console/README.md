@@ -16,3 +16,17 @@
 - 按统一基准展示原分支与 Fork 分支（或不同模型/Prompt 版本）的量化 Diff：
   - **分叉点后增量对比（Post-Fork Delta）**：针对存在共同 `forked_from_checkpoint_id` 的对比，从分叉点起算对比后续步骤的耗时、Token 与成本，并单列等效全量；
   - **全量回归配对对比**：针对两个模型/Prompt 版本各自从头运行的独立任务（无共同分叉点），按 `(case_id, dataset_version)` 配对比较完整 Run，并同步标注 `model_id`、`prompt_version` 与 `pricing_version`。
+
+## 本地启动
+
+```bash
+# 1. 启动 Runtime Phase 2 控制面与内置演示 Worker（终端 1）
+cd ../runtime
+go run ./cmd/runtime migrate --dir migrations
+go run ./cmd/runtime serve --addr :8080 --with-demo-worker
+
+# 2. 安装依赖并启动 Console 前端（终端 2）
+cd ../console
+npm install
+npm run dev
+```
