@@ -263,11 +263,19 @@ func TestPhase3Fault4_ApprovalSuspension24hReleasesWorkerAndResumes(t *testing.T
 		t.Fatalf("expected no runnable work during 24h approval suspension: worked=%v err=%v", worked, err)
 	}
 
-	// Step 4: approval callback arrives via API -> run1 becomes queued and completes on next worker step.
-	resp := doAPIReq(t, srv, "POST", "/v1/runs/"+run1.ID+"/approve", "t1", "operator", map[string]any{
+	// Step 4: non-matching role (operator) is rejected with 403; matching admin succeeds -> run1 resumes and completes.
+	denied := doAPIReq(t, srv, "POST", "/v1/runs/"+run1.ID+"/approve", "t1", "operator", map[string]any{
+		"idempotency_key": "appr-cb-denied",
+		"decision":        "approved",
+		"reason":          "operator should be denied",
+	})
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin approver, got %d %s", denied.Code, denied.Body.String())
+	}
+	resp := doAPIReq(t, srv, "POST", "/v1/runs/"+run1.ID+"/approve", "t1", "admin", map[string]any{
 		"idempotency_key": "appr-cb-1",
 		"decision":        "approved",
-		"reason":          "verified by operator",
+		"reason":          "verified by admin",
 	})
 	if resp.Code != http.StatusOK {
 		t.Fatalf("approve failed: %d %s", resp.Code, resp.Body.String())

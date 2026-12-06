@@ -1,14 +1,36 @@
-// Package auth implements tenant isolation and role-based access control (RBAC)
-// for the control plane HTTP API per ADR-0008.
+// Package auth implements tenant isolation, trusted HMAC bearer authentication,
+// field-level payload projection, and RBAC for the control plane HTTP API (ADR-0008, ADR-0010).
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
 )
+
+// AuthMode selects how incoming HTTP caller identity is authenticated.
+type AuthMode string
+
+const (
+	// AuthModeDevHeaders trusts X-Tenant-ID / X-Role headers (strictly for local dev/testing).
+	AuthModeDevHeaders AuthMode = "dev_headers"
+	// AuthModeHMACBearer requires a signed Authorization: Bearer <payload>.<sig> token.
+	AuthModeHMACBearer AuthMode = "hmac_bearer"
+)
+
+// Config configures HTTP control-plane authentication.
+type Config struct {
+	Mode       AuthMode
+	HMACSecret []byte
+	Now        func() time.Time
+}
 
 // Action enumerates protected control-plane operations.
 type Action string
@@ -17,6 +39,7 @@ const (
 	ActionViewRun         Action = "view_run"
 	ActionViewCheckpoints Action = "view_checkpoints"
 	ActionForkRun         Action = "fork_run"
+	ActionApproveRun      Action = "approve_run"
 	ActionExportEval      Action = "export_eval"
 	ActionReconcile       Action = "reconcile"
 )
@@ -29,6 +52,7 @@ var rolePermissions = map[domain.Role]map[Action]bool{
 		ActionViewRun:         true,
 		ActionViewCheckpoints: true,
 		ActionForkRun:         true,
+		ActionApproveRun:      true,
 	},
 	domain.RoleEvalExporter: {
 		ActionViewRun:    true,
@@ -38,14 +62,66 @@ var rolePermissions = map[domain.Role]map[Action]bool{
 		ActionViewRun:         true,
 		ActionViewCheckpoints: true,
 		ActionForkRun:         true,
+		ActionApproveRun:      true,
 		ActionExportEval:      true,
 		ActionReconcile:       true,
 	},
 }
 
-// ParsePrincipal extracts tenant, role, and subject headers from an HTTP request.
-// Requires X-Tenant-ID and X-Role to be valid non-empty values.
+type tokenClaims struct {
+	TenantID string `json:"tenant_id"`
+	Role     string `json:"role"`
+	Subject  string `json:"subject"`
+	Exp      int64  `json:"exp"`
+}
+
+// SignBearerToken creates a signed HMAC-SHA256 bearer token for shared/non-dev deployments.
+func SignBearerToken(p domain.Principal, secret []byte, ttl time.Duration, now time.Time) (string, error) {
+	if len(secret) == 0 {
+		return "", fmt.Errorf("empty HMAC secret")
+	}
+	if _, ok := rolePermissions[p.Role]; !ok {
+		return "", fmt.Errorf("unsupported role %q", p.Role)
+	}
+	claims := tokenClaims{
+		TenantID: p.TenantID,
+		Role:     string(p.Role),
+		Subject:  p.Subject,
+		Exp:      now.Add(ttl).Unix(),
+	}
+	rawClaims, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(rawClaims)
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(payloadB64))
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payloadB64 + "." + sigB64, nil
+}
+
+// ParsePrincipal extracts caller identity using dev_headers mode (for unit tests/local dev).
 func ParsePrincipal(r *http.Request) (domain.Principal, error) {
+	return ParsePrincipalWithConfig(r, Config{Mode: AuthModeDevHeaders})
+}
+
+// ParsePrincipalWithConfig authenticates the caller according to cfg.Mode.
+func ParsePrincipalWithConfig(r *http.Request, cfg Config) (domain.Principal, error) {
+	mode := cfg.Mode
+	if mode == "" {
+		mode = AuthModeDevHeaders
+	}
+	switch mode {
+	case AuthModeDevHeaders:
+		return parseDevHeaders(r)
+	case AuthModeHMACBearer:
+		return parseHMACBearer(r, cfg.HMACSecret, cfg.Now)
+	default:
+		return domain.Principal{}, fmt.Errorf("unsupported auth mode %q", mode)
+	}
+}
+
+func parseDevHeaders(r *http.Request) (domain.Principal, error) {
 	tenant := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 	if tenant == "" {
 		return domain.Principal{}, fmt.Errorf("missing X-Tenant-ID header")
@@ -69,6 +145,64 @@ func ParsePrincipal(r *http.Request) (domain.Principal, error) {
 	}, nil
 }
 
+func parseHMACBearer(r *http.Request, secret []byte, nowFn func() time.Time) (domain.Principal, error) {
+	if len(secret) == 0 {
+		return domain.Principal{}, fmt.Errorf("server HMAC secret is not configured")
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(authz, "Bearer ") {
+		return domain.Principal{}, fmt.Errorf("missing Bearer token")
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return domain.Principal{}, fmt.Errorf("malformed bearer token")
+	}
+	payloadB64, sigB64 := parts[0], parts[1]
+	gotSig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return domain.Principal{}, fmt.Errorf("invalid token signature encoding")
+	}
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(payloadB64))
+	expectedSig := mac.Sum(nil)
+	if !hmac.Equal(gotSig, expectedSig) {
+		return domain.Principal{}, fmt.Errorf("invalid bearer token signature")
+	}
+
+	rawClaims, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return domain.Principal{}, fmt.Errorf("invalid token claims encoding")
+	}
+	var claims tokenClaims
+	if err := json.Unmarshal(rawClaims, &claims); err != nil {
+		return domain.Principal{}, fmt.Errorf("invalid token claims JSON")
+	}
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
+	if claims.Exp <= now.Unix() {
+		return domain.Principal{}, fmt.Errorf("bearer token expired")
+	}
+	if claims.TenantID == "" {
+		return domain.Principal{}, fmt.Errorf("token missing tenant_id")
+	}
+	role := domain.Role(claims.Role)
+	if _, ok := rolePermissions[role]; !ok {
+		return domain.Principal{}, fmt.Errorf("unsupported role %q", claims.Role)
+	}
+	subj := claims.Subject
+	if subj == "" {
+		subj = "token-subject"
+	}
+	return domain.Principal{
+		TenantID: claims.TenantID,
+		Role:     role,
+		Subject:  subj,
+	}, nil
+}
+
 // Authorize checks both role permission for the action and optional tenant ownership of targetTenantID.
 // Cross-tenant access returns domain.ErrNotFound so existence is not leaked across tenants.
 func Authorize(p domain.Principal, action Action, targetTenantID string) error {
@@ -80,4 +214,16 @@ func Authorize(p domain.Principal, action Action, targetTenantID string) error {
 		return fmt.Errorf("%w: role %q cannot perform %q", domain.ErrForbidden, p.Role, action)
 	}
 	return nil
+}
+
+// ProjectRunForRole redacts checkpoint-derived and sensitive payload fields from Run
+// responses when the caller lacks ActionViewCheckpoints permission (ADR-0010).
+func ProjectRunForRole(run domain.Run, p domain.Principal) domain.Run {
+	if Authorize(p, ActionViewCheckpoints, run.TenantID) == nil {
+		return run
+	}
+	run.InputPayload = nil
+	run.OutputPayload = nil
+	run.ForkOverrides = nil
+	return run
 }

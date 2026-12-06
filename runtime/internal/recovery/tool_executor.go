@@ -184,10 +184,16 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 	case store.ToolClaimCompleted:
 		return claim.Receipt, nil
 
-	case store.ToolClaimAlreadyStarted:
-		if claim.StartedEvent != nil && claim.StartedEvent.FencingToken == req.FencingToken {
-			return e.waitForSameLeaseCompletion(ctx, req, claimReq)
-		}
+	case store.ToolClaimAlreadyStarted, store.ToolClaimRecoveryInFlight:
+		return e.waitForSameLeaseCompletion(ctx, req, claimReq)
+
+	case store.ToolClaimRecoveryAcquired:
+		finishFlight := e.startFlight(flightKey{
+			runID:          req.RunID,
+			idempotencyKey: req.IdempotencyKey,
+			fencingToken:   req.FencingToken,
+		})
+		defer finishFlight()
 		// True lease takeover (StartedEvent.FencingToken < req.FencingToken): restore persisted intent and recover.
 		req = restoreRequestFromStartedEvent(req, claim.StartedEvent)
 
@@ -235,11 +241,16 @@ func (e *Executor) waitForSameLeaseCompletion(
 		idempotencyKey: req.IdempotencyKey,
 		fencingToken:   req.FencingToken,
 	}
+	deadline := time.NewTimer(e.cfg.InFlightWaitTimeout)
+	defer deadline.Stop()
+
 	if fs := e.getFlight(fk); fs != nil {
 		select {
 		case <-fs.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, domain.ErrToolInFlight
 		}
 		recheck, err := e.store.ClaimOrLoadToolCall(ctx, claimReq)
 		if err != nil {
@@ -252,9 +263,7 @@ func (e *Executor) waitForSameLeaseCompletion(
 	}
 
 	// Cross-executor or out-of-band same-lease call: poll briefly until completion or timeout.
-	deadline := time.NewTimer(e.cfg.InFlightWaitTimeout)
-	defer deadline.Stop()
-	for attempt := 0; ; attempt++ {
+	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

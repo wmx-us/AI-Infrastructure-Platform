@@ -1,5 +1,5 @@
-// Package api exposes the Phase 2 HTTP control plane for observability, RBAC-protected
-// checkpoint inspection, Time-Travel Forking, and aligned run Diffs (ADR-0008).
+// Package api exposes the Phase 2/3 HTTP control plane for observability, RBAC-protected
+// checkpoint inspection, Time-Travel Forking, approval callbacks, and aligned run Diffs (ADR-0008, ADR-0010).
 package api
 
 import (
@@ -15,17 +15,24 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 )
 
-// Server wraps RunStore in an RBAC-enforced HTTP handler.
+// Server wraps RunStore in an authenticated, RBAC-enforced HTTP handler.
 type Server struct {
-	store store.RunStore
-	mux   *http.ServeMux
+	store   store.RunStore
+	authCfg auth.Config
+	mux     *http.ServeMux
 }
 
-// NewServer constructs the Phase 2 HTTP control plane router.
+// NewServer constructs the HTTP control plane router using dev_headers auth (for unit tests/local dev).
 func NewServer(s store.RunStore) *Server {
+	return NewServerWithAuth(s, auth.Config{Mode: auth.AuthModeDevHeaders})
+}
+
+// NewServerWithAuth constructs the HTTP control plane router with explicit authentication config.
+func NewServerWithAuth(s store.RunStore, authCfg auth.Config) *Server {
 	srv := &Server{
-		store: s,
-		mux:   http.NewServeMux(),
+		store:   s,
+		authCfg: authCfg,
+		mux:     http.NewServeMux(),
 	}
 	srv.routes()
 	return srv
@@ -35,7 +42,7 @@ func NewServer(s store.RunStore) *Server {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Tenant-ID, X-Role, X-Subject")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-ID, X-Role, X-Subject")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -63,7 +70,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -81,7 +88,11 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+	projected := make([]domain.Run, len(runs))
+	for i, run := range runs {
+		projected[i] = auth.ProjectRunForRole(run, p)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": projected})
 }
 
 type createRunPayload struct {
@@ -95,7 +106,7 @@ type createRunPayload struct {
 }
 
 func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -132,11 +143,11 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, map[string]any{"created": created, "run": run})
+	writeJSON(w, status, map[string]any{"created": created, "run": auth.ProjectRunForRole(run, p)})
 }
 
 func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -161,7 +172,6 @@ func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only expose checkpoint snapshots if caller's role is permitted to view checkpoints.
 	var checkpoints []domain.Checkpoint
 	if auth.Authorize(p, auth.ActionViewCheckpoints, run.TenantID) == nil {
 		checkpoints, err = s.store.ListCheckpoints(r.Context(), runID)
@@ -169,10 +179,17 @@ func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, err)
 			return
 		}
+	} else {
+		// Hide checkpoint-derived step payloads on events for roles without ActionViewCheckpoints.
+		for i := range events {
+			if events[i].EventType == domain.EventToolCallStarted || events[i].EventType == domain.EventToolCallCompleted {
+				events[i].Payload = json.RawMessage(`{"_redacted":"requires checkpoint view permission"}`)
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":         run,
+		"run":         auth.ProjectRunForRole(run, p),
 		"events":      events,
 		"spans":       spans,
 		"checkpoints": checkpoints,
@@ -180,7 +197,7 @@ func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListCheckpoints(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -202,7 +219,7 @@ func (s *Server) handleListCheckpoints(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleForkPreview(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -226,6 +243,7 @@ func (s *Server) handleForkPreview(w http.ResponseWriter, r *http.Request) {
 
 type forkRunPayload struct {
 	CheckpointID       string                    `json:"checkpoint_id"`
+	IdempotencyKey     string                    `json:"idempotency_key"`
 	ForkSideEffectMode domain.ForkSideEffectMode `json:"fork_side_effect_mode"`
 	ModelID            string                    `json:"model_id"`
 	PromptVersion      string                    `json:"prompt_version"`
@@ -234,7 +252,7 @@ type forkRunPayload struct {
 }
 
 func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -258,9 +276,10 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	forked, err := s.store.ForkRun(r.Context(), store.ForkRunInput{
+	forked, created, err := s.store.ForkRun(r.Context(), store.ForkRunInput{
 		ParentRunID:        runID,
 		CheckpointID:       req.CheckpointID,
+		IdempotencyKey:     req.IdempotencyKey,
 		ForkSideEffectMode: req.ForkSideEffectMode,
 		ModelID:            req.ModelID,
 		PromptVersion:      req.PromptVersion,
@@ -271,11 +290,15 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"run": forked})
+	status := http.StatusCreated
+	if !created {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, map[string]any{"created": created, "run": auth.ProjectRunForRole(forked, p)})
 }
 
 func (s *Server) handleDiffRuns(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -312,7 +335,7 @@ func (s *Server) handleDiffRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvalExport(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -349,7 +372,7 @@ type approveRunPayload struct {
 }
 
 func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -359,7 +382,7 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if !requireAuth(w, p, auth.ActionForkRun, run.TenantID) {
+	if !requireAuth(w, p, auth.ActionApproveRun, run.TenantID) {
 		return
 	}
 	var req approveRunPayload
@@ -377,17 +400,18 @@ func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated, applied, err := s.store.ResolveApproval(r.Context(), store.ResolveApprovalInput{
-		RunID:          runID,
-		IdempotencyKey: req.IdempotencyKey,
-		ApproverRole:   string(p.Role),
-		Decision:       req.Decision,
-		Reason:         req.Reason,
+		RunID:           runID,
+		IdempotencyKey:  req.IdempotencyKey,
+		ApproverRole:    string(p.Role),
+		ApproverSubject: p.Subject,
+		Decision:        req.Decision,
+		Reason:          req.Reason,
 	})
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"applied": applied, "run": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"applied": applied, "run": auth.ProjectRunForRole(updated, p)})
 }
 
 type createEvalReportPayload struct {
@@ -407,7 +431,7 @@ type createEvalReportPayload struct {
 }
 
 func (s *Server) handleCreateEvalReport(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -443,7 +467,7 @@ func (s *Server) handleCreateEvalReport(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListEvalReports(w http.ResponseWriter, r *http.Request) {
-	p, ok := requirePrincipal(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -458,8 +482,8 @@ func (s *Server) handleListEvalReports(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"reports": reports})
 }
 
-func requirePrincipal(w http.ResponseWriter, r *http.Request) (domain.Principal, bool) {
-	p, err := auth.ParsePrincipal(r)
+func (s *Server) requirePrincipal(w http.ResponseWriter, r *http.Request) (domain.Principal, bool) {
+	p, err := auth.ParsePrincipalWithConfig(r, s.authCfg)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return domain.Principal{}, false

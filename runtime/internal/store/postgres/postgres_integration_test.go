@@ -11,13 +11,19 @@
 package postgres_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +102,7 @@ func (b *pgTicketBackend) Lookup(ctx context.Context, req recovery.ToolRequest) 
 	return recovery.LookupOutcome{Status: recovery.LookupStatusConfirmedAbsent}
 }
 
-func openIsolatedTestDB(t *testing.T, applyMigrations bool, maxVersion string) (*sql.DB, string) {
+func openIsolatedTestDB(t *testing.T, applyMigrations bool, maxVersion string) (*sql.DB, string, string) {
 	t.Helper()
 	baseDSN := os.Getenv("DATABASE_URL")
 	if baseDSN == "" {
@@ -107,9 +113,20 @@ func openIsolatedTestDB(t *testing.T, applyMigrations bool, maxVersion string) (
 	if err != nil {
 		t.Fatalf("parse DATABASE_URL: %v", err)
 	}
+	baseDBName := strings.TrimPrefix(parsed.Path, "/")
+	if qName := parsed.Query().Get("dbname"); qName != "" {
+		baseDBName = qName
+	}
 
-	// Connect to postgres system DB (or base DSN) only to create/drop an isolated temporary database.
-	adminURL := *parsed
+	stripDBQuery := func(u url.URL) url.URL {
+		q := u.Query()
+		q.Del("dbname")
+		q.Del("database")
+		u.RawQuery = q.Encode()
+		return u
+	}
+
+	adminURL := stripDBQuery(*parsed)
 	adminURL.Path = "/postgres"
 	adminDB, err := sql.Open("pgx", adminURL.String())
 	if err != nil {
@@ -132,13 +149,23 @@ func openIsolatedTestDB(t *testing.T, applyMigrations bool, maxVersion string) (
 		_ = adminDB.Close()
 	})
 
-	testURL := *parsed
+	testURL := stripDBQuery(*parsed)
 	testURL.Path = "/" + dbName
-	testDB, err := sql.Open("pgx", testURL.String())
+	testDSN := testURL.String()
+	testDB, err := sql.Open("pgx", testDSN)
 	if err != nil {
 		t.Fatalf("open isolated test db %s: %v", dbName, err)
 	}
 	t.Cleanup(func() { _ = testDB.Close() })
+
+	// Verify exact target database identity BEFORE running any migration.
+	var actualDB string
+	if err := testDB.QueryRowContext(ctx, `SELECT current_database()`).Scan(&actualDB); err != nil {
+		t.Fatalf("verify current_database(): %v", err)
+	}
+	if actualDB != dbName || actualDB == baseDBName {
+		t.Fatalf("isolation check failed: expected %q (not %q), got %q", dbName, baseDBName, actualDB)
+	}
 
 	if applyMigrations {
 		if _, err := migrate.Up(ctx, testDB, "../../../migrations", maxVersion); err != nil {
@@ -146,7 +173,7 @@ func openIsolatedTestDB(t *testing.T, applyMigrations bool, maxVersion string) (
 		}
 	}
 
-	return testDB, baseDSN
+	return testDB, testDSN, dbName
 }
 
 func TestPostgresIntegration_IsolationPreservesBaseDatabase(t *testing.T) {
@@ -175,13 +202,13 @@ func TestPostgresIntegration_IsolationPreservesBaseDatabase(t *testing.T) {
 	}
 
 	// Run full migration + down teardown inside an isolated temporary database.
-	testDB, _ := openIsolatedTestDB(t, true, "")
+	testDB, _, expectedDB := openIsolatedTestDB(t, true, "")
 	var currentDB string
 	if err := testDB.QueryRowContext(ctx, `SELECT current_database()`).Scan(&currentDB); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(currentDB, "ai_infra_it_") {
-		t.Fatalf("expected isolated temp database, got %s", currentDB)
+	if currentDB != expectedDB {
+		t.Fatalf("expected isolated temp database %q, got %q", expectedDB, currentDB)
 	}
 	if err := migrate.DownAll(ctx, testDB, "../../../migrations"); err != nil {
 		t.Fatalf("down migrations in temp db failed: %v", err)
@@ -199,7 +226,7 @@ func TestPostgresIntegration_IsolationPreservesBaseDatabase(t *testing.T) {
 }
 
 func TestPostgresIntegration_CrashBeforeReceiptPersisted(t *testing.T) {
-	db, _ := openIsolatedTestDB(t, true, "")
+	db, _, _ := openIsolatedTestDB(t, true, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -254,17 +281,27 @@ func TestPostgresIntegration_CrashBeforeReceiptPersisted(t *testing.T) {
 		return out.Err
 	}, worker.Config{LeaseTTL: 300 * time.Millisecond, RenewInterval: time.Hour, TaskTypes: []string{"ticket_agent"}})
 
-	worked1, _ := pool1.StepOnce(ctx, "pg-worker-1")
-	if !worked1 {
-		t.Fatal("expected worker-1 to claim run")
+	worked1, stepErr1 := pool1.StepOnce(ctx, "pg-worker-1")
+	if !worked1 || stepErr1 == nil {
+		t.Fatalf("expected worker-1 to claim run and fail with simulated crash, got worked=%v err=%v", worked1, stepErr1)
 	}
 
-	// Confirm tool_call_completed is NOT in PG yet!
+	// Confirm exact pre-takeover fault state: 1 downstream ticket created, 1 tool_call_started, 0 tool_call_completed!
+	if backend.createdCount != 1 {
+		t.Fatalf("expected exactly 1 downstream ticket before takeover, got %d", backend.createdCount)
+	}
 	evsMid, _ := st.ListEvents(ctx, run.ID)
+	startedMid := 0
 	for _, ev := range evsMid {
+		if ev.EventType == domain.EventToolCallStarted {
+			startedMid++
+		}
 		if ev.EventType == domain.EventToolCallCompleted {
 			t.Fatalf("tool_call_completed must not exist yet before worker-2 takeover")
 		}
+	}
+	if startedMid != 1 {
+		t.Fatalf("expected exactly 1 tool_call_started before takeover, got %d", startedMid)
 	}
 
 	// Wait for lease expiry, then Worker 2 takes over and completes recovery.
@@ -335,8 +372,168 @@ func TestPostgresIntegration_CrashBeforeReceiptPersisted(t *testing.T) {
 	}
 }
 
+func TestPostgresIntegration_RealSubprocessSIGKILLCrashRecovery(t *testing.T) {
+	db, testDSN, _ := openIsolatedTestDB(t, true, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Build standalone crash-worker binary in TempDir.
+	binPath := filepath.Join(t.TempDir(), "sigkill_worker")
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./testdata/sigkill_worker.go")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build sigkill_worker failed: %v\n%s", err, out)
+	}
+
+	// HTTP ticket server backed by idempotency_key.
+	var mu sync.Mutex
+	tickets := make(map[string]string)
+	createdCount := 0
+	ticketSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			IdempotencyKey string `json:"idempotency_key"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		defer mu.Unlock()
+		id, ok := tickets[body.IdempotencyKey]
+		if !ok {
+			createdCount++
+			id = fmt.Sprintf("SIGKILL-TKT-%d", createdCount)
+			tickets[body.IdempotencyKey] = id
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ticket_id": id})
+	}))
+	defer ticketSrv.Close()
+
+	st := postgres.New(db)
+	run, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "pg-tenant", ThreadID: "pg-sigkill", TraceID: "tr-sigkill", TaskType: "ticket_agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const idemKey = "sigkill-op-1"
+	cmd := exec.CommandContext(ctx, binPath)
+	cmd.Env = append(os.Environ(),
+		"TEST_DB_DSN="+testDSN,
+		"TEST_TICKET_URL="+ticketSrv.URL,
+		"TEST_IDEM_KEY="+idemKey,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sigkill_worker: %v", err)
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	ready := false
+	for scanner.Scan() {
+		if strings.TrimSpace(scanner.Text()) == "READY_FOR_SIGKILL" {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		_ = cmd.Process.Kill()
+		t.Fatalf("sigkill_worker exited before ready; stderr=%s", stderr.String())
+	}
+
+	// Send real OS SIGKILL before tool_call_completed can be persisted.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL failed: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Verify exact mid-crash invariants in PG and downstream.
+	mu.Lock()
+	midCreated := createdCount
+	mu.Unlock()
+	if midCreated != 1 {
+		t.Fatalf("expected 1 downstream ticket at SIGKILL moment, got %d", midCreated)
+	}
+	midEvs, _ := st.ListEvents(ctx, run.ID)
+	if len(midEvs) == 0 || midEvs[len(midEvs)-1].EventType != domain.EventToolCallStarted {
+		t.Fatalf("expected last event before SIGKILL to be tool_call_started, got %+v", midEvs)
+	}
+
+	// Wait for 400ms lease expiry, then Worker 2 recovers via HTTP ticket driver.
+	time.Sleep(500 * time.Millisecond)
+
+	httpDriver := &httpTicketDriver{baseURL: ticketSrv.URL}
+	exec2 := recovery.NewExecutor(st, recovery.Config{
+		RetryPolicy: retry.Policy{BaseDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond, MaxAttempts: 3, DisableJitter: true},
+		LeaseTTL:    5 * time.Second,
+	})
+	pool2 := worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
+		receipt, err := exec2.ExecuteOrRecover(execCtx, recovery.ToolRequest{
+			RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
+			StepName: "create_ticket", ToolName: "ticket_api",
+			Capability: domain.ToolCapabilityIdempotent, IdempotencyKey: idemKey,
+		}, httpDriver)
+		if err != nil {
+			return err
+		}
+		if receipt["ticket_id"] != "SIGKILL-TKT-1" {
+			return fmt.Errorf("unexpected receipt: %+v", receipt)
+		}
+		done := domain.RunStatusCompleted
+		_, err = s.CommitTransaction(execCtx, store.CommitRequest{
+			RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
+			NextStatus: &done, Events: []store.NewEvent{{EventType: domain.EventRunCompleted, StepName: "finish"}},
+		})
+		return err
+	}, worker.Config{LeaseTTL: 5 * time.Second, TaskTypes: []string{"ticket_agent"}})
+
+	worked2, err := pool2.StepOnce(ctx, "pg-worker-after-sigkill")
+	if err != nil || !worked2 {
+		t.Fatalf("worker-2 takeover after SIGKILL failed: worked=%v err=%v", worked2, err)
+	}
+
+	mu.Lock()
+	finalCreated := createdCount
+	mu.Unlock()
+	if finalCreated != 1 {
+		t.Fatalf("expected exactly 1 downstream ticket after SIGKILL recovery, got %d", finalCreated)
+	}
+	finalRun, _ := st.GetRun(ctx, run.ID)
+	if finalRun.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected completed run, got %s", finalRun.Status)
+	}
+}
+
+type httpTicketDriver struct {
+	baseURL string
+}
+
+func (d *httpTicketDriver) Execute(ctx context.Context, req recovery.ToolRequest) recovery.ToolOutcome {
+	body, _ := json.Marshal(map[string]string{"idempotency_key": req.IdempotencyKey})
+	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, d.baseURL+"/tickets", bytes.NewReader(body))
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return recovery.ToolOutcome{Ambiguous: true, Err: err}
+	}
+	defer resp.Body.Close()
+	var receipt map[string]any
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	_ = dec.Decode(&receipt)
+	return recovery.ToolOutcome{Receipt: receipt}
+}
+
+func (d *httpTicketDriver) Lookup(_ context.Context, _ recovery.ToolRequest) recovery.LookupOutcome {
+	return recovery.LookupOutcome{Status: recovery.LookupStatusPendingOrUnknown}
+}
+
 func TestPostgresIntegration_FencingRejectsLateCommitWhileStillRunning(t *testing.T) {
-	db, _ := openIsolatedTestDB(t, true, "")
+	db, _, _ := openIsolatedTestDB(t, true, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -424,12 +621,20 @@ func TestPostgresIntegration_FencingRejectsLateCommitWhileStillRunning(t *testin
 }
 
 func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T) {
-	// 1. Initialize a 0001-only database and insert a historical run.
-	db, _ := openIsolatedTestDB(t, true, "0001")
+	// 1. Initialize an UNTRACKED legacy 0001-only database (raw SQL without schema_migrations) and insert a historical run.
+	db, _, _ := openIsolatedTestDB(t, false, "")
 	ctx := context.Background()
 
+	raw0001, err := os.ReadFile("../../../migrations/0001_init_core_tables.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, string(raw0001)); err != nil {
+		t.Fatalf("apply raw 0001 failed: %v", err)
+	}
+
 	var histRunID string
-	err := db.QueryRowContext(ctx, `
+	err = db.QueryRowContext(ctx, `
 		INSERT INTO runs (tenant_id, thread_id, trace_id, status, input_payload)
 		VALUES ('hist-t', 'hist-th', 'hist-tr', 'queued', '{"order_id":9007199254740993}'::jsonb)
 		RETURNING id::text
@@ -438,13 +643,31 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 		t.Fatalf("insert historical 0001 run failed: %v", err)
 	}
 
-	// 2. Upgrade from 0001 -> 0002 -> 0003 -> 0004 -> 0005 incrementally, then re-run migrate (must be idempotent).
+	// 2. Inject failure right before committing 0002 to prove DDL + schema_migrations roll back together!
+	_, hookErr := migrate.UpWithHook(ctx, db, "../../../migrations", "0002", func(version string) error {
+		if strings.HasPrefix(version, "0002") {
+			return errors.New("injected failure before commit")
+		}
+		return nil
+	})
+	if hookErr == nil {
+		t.Fatal("expected injected migration hook failure")
+	}
+	var idxExists sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('uq_events_run_tool_started')::text`).Scan(&idxExists); err != nil {
+		t.Fatal(err)
+	}
+	if idxExists.Valid {
+		t.Fatal("0002 DDL was not rolled back when migration transaction aborted")
+	}
+
+	// 3. Retry full incremental upgrade from adopted 0001 -> 0002..0006, then verify idempotent re-run.
 	applied, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 4 {
-		t.Fatalf("expected 4 incremental migrations (0002..0005), got %v", applied)
+	if len(applied) != 5 {
+		t.Fatalf("expected 5 incremental migrations (0002..0006) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -504,7 +727,7 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 }
 
 func TestPostgresIntegration_QueryableDelayedReceiptAndUniqueClaim(t *testing.T) {
-	db, _ := openIsolatedTestDB(t, true, "")
+	db, _, _ := openIsolatedTestDB(t, true, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -575,7 +798,7 @@ func TestPostgresIntegration_QueryableDelayedReceiptAndUniqueClaim(t *testing.T)
 }
 
 func TestPostgresIntegration_SpansForkPreviewAndAlignedDiff(t *testing.T) {
-	db, _ := openIsolatedTestDB(t, true, "")
+	db, _, _ := openIsolatedTestDB(t, true, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -655,7 +878,7 @@ func TestPostgresIntegration_SpansForkPreviewAndAlignedDiff(t *testing.T) {
 		t.Fatalf("unexpected fork preview: %+v", preview)
 	}
 
-	forked, err := st.ForkRun(ctx, store.ForkRunInput{
+	forked, _, err := st.ForkRun(ctx, store.ForkRunInput{
 		ParentRunID:        parent.ID,
 		CheckpointID:       resCkpt.Checkpoint.ID,
 		ForkSideEffectMode: domain.ForkSideEffectNewOperation,
@@ -689,7 +912,7 @@ func TestPostgresIntegration_SpansForkPreviewAndAlignedDiff(t *testing.T) {
 }
 
 func TestPostgresIntegration_ApprovalSuspensionIdempotentAndEvalReports(t *testing.T) {
-	db, _ := openIsolatedTestDB(t, true, "")
+	db, _, _ := openIsolatedTestDB(t, true, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

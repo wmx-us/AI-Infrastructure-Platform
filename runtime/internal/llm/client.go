@@ -1,6 +1,6 @@
 // Package llm provides an OpenAI/LiteLLM-compatible HTTP gateway client with
 // TraceID propagation, HTTP 429 Retry-After + jittered exponential backoff,
-// event logging, and OpenTelemetry GenAI span recording.
+// pricing table resolution, event logging, and OpenTelemetry GenAI span recording.
 package llm
 
 import (
@@ -20,6 +20,48 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/telemetry"
 )
+
+// ModelPricing defines micro-USD per 1M input/output tokens.
+type ModelPricing struct {
+	InputMicrosPer1M  int64
+	OutputMicrosPer1M int64
+}
+
+// PricingKey identifies a priced (model_id, pricing_version) pair.
+type PricingKey struct {
+	ModelID        string
+	PricingVersion string
+}
+
+// DefaultPricingTable returns built-in pricing rates for known demo/eval models.
+func DefaultPricingTable() map[PricingKey]ModelPricing {
+	return map[PricingKey]ModelPricing{
+		{ModelID: "gpt-4.1-mini", PricingVersion: "2026-12"}: {InputMicrosPer1M: 400_000, OutputMicrosPer1M: 1_600_000},
+		{ModelID: "gpt-4.1", PricingVersion: "2026-12"}:      {InputMicrosPer1M: 2_000_000, OutputMicrosPer1M: 8_000_000},
+	}
+}
+
+// ComputeCostMicros computes micro-USD cost for token usage.
+// Returns (0, false) when the model/pricing_version is unknown so callers record unknown_pricing.
+func ComputeCostMicros(table map[PricingKey]ModelPricing, modelID, pricingVersion string, inTok, outTok int64) (int64, bool) {
+	if table == nil {
+		return 0, false
+	}
+	rate, ok := table[PricingKey{ModelID: modelID, PricingVersion: pricingVersion}]
+	if !ok {
+		return 0, false
+	}
+	inCost := (inTok * rate.InputMicrosPer1M) / 1_000_000
+	outCost := (outTok * rate.OutputMicrosPer1M) / 1_000_000
+	// Ensure non-zero token usage with a known non-zero rate does not round down to 0 micros.
+	if inTok > 0 && rate.InputMicrosPer1M > 0 && inCost == 0 {
+		inCost = 1
+	}
+	if outTok > 0 && rate.OutputMicrosPer1M > 0 && outCost == 0 {
+		outCost = 1
+	}
+	return inCost + outCost, true
+}
 
 // ChatMessage represents a single OpenAI chat message.
 type ChatMessage struct {
@@ -42,25 +84,28 @@ type ChatRequest struct {
 	Messages       []ChatMessage
 }
 
-// ChatResponse returns model content and usage tokens.
+// ChatResponse returns model content, usage tokens, and pricing status.
 type ChatResponse struct {
 	Content      string
 	InputTokens  int64
 	OutputTokens int64
+	CostMicros   int64
+	CostKnown    bool
 	Attempts     int
 }
 
 // GatewayClient calls an OpenAI-compatible AI gateway (e.g., LiteLLM / New API).
 type GatewayClient struct {
-	BaseURL    string
-	APIKey     string
-	HTTPClient *http.Client
-	Policy     retry.Policy
-	Store      store.RunStore
-	Recorder   *telemetry.Recorder
-	LeaseTTL   time.Duration
-	Sleep      func(context.Context, time.Duration) error
-	RNG        *rand.Rand
+	BaseURL      string
+	APIKey       string
+	HTTPClient   *http.Client
+	Policy       retry.Policy
+	PricingTable map[PricingKey]ModelPricing
+	Store        store.RunStore
+	Recorder     *telemetry.Recorder
+	LeaseTTL     time.Duration
+	Sleep        func(context.Context, time.Duration) error
+	RNG          *rand.Rand
 }
 
 // ChatCompletions invokes /v1/chat/completions with HTTP 429 and transient 5xx exponential backoff.
@@ -153,6 +198,12 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				content = parsed.Choices[0].Message.Content
 			}
 
+			costMicros, costKnown := ComputeCostMicros(c.PricingTable, req.ModelID, req.PricingVersion, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens)
+			costStatus := "unknown_pricing"
+			if costKnown {
+				costStatus = "priced"
+			}
+
 			if c.Store != nil && req.RunID != "" {
 				if _, err := c.Store.CommitTransaction(ctx, store.CommitRequest{
 					RunID:        req.RunID,
@@ -176,12 +227,17 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				}
 			}
 			if span != nil {
-				_, _ = span.Finish(ctx, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, 0, nil, map[string]any{"attempts": attempt + 1})
+				_, _ = span.Finish(ctx, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, costMicros, nil, map[string]any{
+					"attempts":    attempt + 1,
+					"cost_status": costStatus,
+				})
 			}
 			return ChatResponse{
 				Content:      content,
 				InputTokens:  parsed.Usage.PromptTokens,
 				OutputTokens: parsed.Usage.CompletionTokens,
+				CostMicros:   costMicros,
+				CostKnown:    costKnown,
 				Attempts:     attempt + 1,
 			}, nil
 		}
@@ -230,7 +286,7 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 	}
 
 	if span != nil {
-		_, _ = span.Finish(ctx, 0, 0, 0, lastErr, nil)
+		_, _ = span.Finish(ctx, 0, 0, 0, lastErr, map[string]any{"cost_status": "error"})
 	}
 	if lastErr == nil {
 		lastErr = errors.New("gateway completion failed")

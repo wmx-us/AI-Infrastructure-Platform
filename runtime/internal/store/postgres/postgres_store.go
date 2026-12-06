@@ -18,7 +18,7 @@ import (
 const runSelectCols = `id, tenant_id, thread_id, trace_id, task_type, COALESCE(idempotency_key, ''),
        status, COALESCE(lease_owner, ''), lease_expires_at, fencing_token,
        last_event_seq, COALESCE(parent_run_id::text, ''), COALESCE(forked_from_checkpoint_id::text, ''),
-       fork_side_effect_mode, fork_overrides,
+       COALESCE(fork_source_step_name, ''), fork_side_effect_mode, fork_overrides,
        COALESCE(model_id, ''), COALESCE(prompt_version, ''), COALESCE(pricing_version, ''),
        input_payload, output_payload, COALESCE(error_message, ''),
        created_at, updated_at, completed_at`
@@ -76,21 +76,21 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 		INSERT INTO runs (
 			tenant_id, thread_id, trace_id, task_type, idempotency_key, status,
 			fencing_token, last_event_seq, parent_run_id, forked_from_checkpoint_id,
-			fork_side_effect_mode, fork_overrides,
+			fork_source_step_name, fork_side_effect_mode, fork_overrides,
 			model_id, prompt_version, pricing_version, input_payload
 		)
 		VALUES (
 			$1, $2, $3, $4, NULLIF($5, ''), 'queued',
 			0, 1, NULLIF($6, '')::uuid, NULLIF($7, '')::uuid,
-			$8, $9::jsonb,
-			NULLIF($10, ''), NULLIF($11, ''), NULLIF($12, ''), $13::jsonb
+			NULLIF($8, ''), $9, $10::jsonb,
+			NULLIF($11, ''), NULLIF($12, ''), NULLIF($13, ''), $14::jsonb
 		)
 		ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL
 		DO NOTHING
 		RETURNING `+runSelectCols,
 		in.TenantID, in.ThreadID, in.TraceID, taskType, in.IdempotencyKey,
 		in.ParentRunID, in.ForkedFromCheckpointID,
-		string(forkMode), string(sanitizedOverrides),
+		in.ForkSourceStepName, string(forkMode), string(sanitizedOverrides),
 		in.ModelID, in.PromptVersion, in.PricingVersion, string(sanitizedInput)))
 	if errors.Is(err, sql.ErrNoRows) && in.IdempotencyKey != "" {
 		existing, fetchErr := scanRun(tx.QueryRowContext(ctx, `
@@ -292,14 +292,14 @@ func (s *Store) ClaimOrLoadToolCall(ctx context.Context, req store.ClaimToolCall
 		FROM events
 		WHERE run_id = $1
 		  AND idempotency_key = $2
-		  AND event_type IN ('tool_call_started', 'tool_call_completed')
+		  AND event_type IN ('tool_call_started', 'tool_takeover_claimed', 'tool_call_completed')
 		ORDER BY seq ASC
 	`, req.RunID, req.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
 
-	var startedEv, completedEv *domain.Event
+	var startedEv, takeoverClaimedEv, completedEv *domain.Event
 	for rows.Next() {
 		var ev domain.Event
 		var capStr string
@@ -312,6 +312,10 @@ func (s *Store) ClaimOrLoadToolCall(ctx context.Context, req store.ClaimToolCall
 		if ev.EventType == domain.EventToolCallStarted && startedEv == nil {
 			c := ev
 			startedEv = &c
+		}
+		if ev.EventType == domain.EventToolTakeoverClaimed && ev.FencingToken == req.FencingToken && takeoverClaimedEv == nil {
+			c := ev
+			takeoverClaimedEv = &c
 		}
 		if ev.EventType == domain.EventToolCallCompleted && completedEv == nil {
 			c := ev
@@ -333,10 +337,74 @@ func (s *Store) ClaimOrLoadToolCall(ctx context.Context, req store.ClaimToolCall
 		}, nil
 	}
 	if startedEv != nil {
+		if startedEv.FencingToken == req.FencingToken {
+			return &store.ToolClaimResult{
+				Status:       store.ToolClaimAlreadyStarted,
+				StartedEvent: startedEv,
+				LastEventSeq: lastSeq,
+			}, nil
+		}
+		if takeoverClaimedEv != nil {
+			return &store.ToolClaimResult{
+				Status:       store.ToolClaimRecoveryInFlight,
+				StartedEvent: startedEv,
+				LastEventSeq: lastSeq,
+			}, nil
+		}
+
+		nextSeq := lastSeq + 1
+		claimPayload, err := domain.SanitizeEventPayload(
+			domain.EventToolTakeoverClaimed,
+			domain.RedactPayload(map[string]any{
+				"strategy":           "takeover_claim",
+				"from_fencing_token": startedEv.FencingToken,
+			}),
+		)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO events (
+				run_id, seq, event_type, step_name, worker_id,
+				fencing_token, idempotency_key, tool_capability, payload
+			)
+			VALUES ($1, $2, 'tool_takeover_claimed', NULLIF($3, ''), $4, $5, $6, NULLIF($7, ''), $8::jsonb)
+		`, req.RunID, nextSeq, startedEv.StepName, req.WorkerID, req.FencingToken,
+			req.IdempotencyKey, string(startedEv.ToolCapability), string(claimPayload)); err != nil {
+			return nil, err
+		}
+
+		ttlMillis := req.LeaseTTL.Milliseconds()
+		res, err := tx.ExecContext(ctx, `
+			UPDATE runs
+			SET last_event_seq = $1,
+			    lease_expires_at = CASE
+			        WHEN $2 > 0 THEN NOW() + ($2 * INTERVAL '1 millisecond')
+			        ELSE lease_expires_at
+			    END,
+			    updated_at = NOW()
+			WHERE id = $3
+			  AND status = 'running'
+			  AND lease_owner = $4
+			  AND fencing_token = $5
+		`, nextSeq, ttlMillis, req.RunID, req.WorkerID, req.FencingToken)
+		if err != nil {
+			return nil, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if affected == 0 {
+			return nil, domain.ErrLeaseLost
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 		return &store.ToolClaimResult{
-			Status:       store.ToolClaimAlreadyStarted,
+			Status:       store.ToolClaimRecoveryAcquired,
 			StartedEvent: startedEv,
-			LastEventSeq: lastSeq,
+			LastEventSeq: nextSeq,
 		}, nil
 	}
 
@@ -760,22 +828,26 @@ func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (st
 	return store.BuildForkPreview(runID, ckpt, evs), nil
 }
 
-func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, error) {
+func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, bool, error) {
 	mode, err := store.ValidateForkMode(in.ForkSideEffectMode)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
 	parent, err := s.GetRun(ctx, in.ParentRunID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
 	ckpt, err := s.GetCheckpoint(ctx, in.ParentRunID, in.CheckpointID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
-	mergedInput, cleanOverrides, err := store.BuildForkInputPayload(ckpt.StateSnapshot, in.InputOverrides)
+	parentEvents, err := s.ListEvents(ctx, in.ParentRunID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
+	}
+	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt.CoveredEventSeq)
+	if err != nil {
+		return domain.Run{}, false, err
 	}
 
 	modelID := in.ModelID
@@ -791,21 +863,22 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 		pricingVer = parent.PricingVersion
 	}
 
-	forked, _, err := s.CreateRun(ctx, store.CreateRunInput{
+	return s.CreateRun(ctx, store.CreateRunInput{
 		TenantID:               parent.TenantID,
 		ThreadID:               parent.ThreadID,
 		TraceID:                fmt.Sprintf("trace-fork-%d", time.Now().UTC().UnixNano()),
 		TaskType:               parent.TaskType,
+		IdempotencyKey:         in.IdempotencyKey,
 		ParentRunID:            parent.ID,
 		ForkedFromCheckpointID: ckpt.ID,
+		ForkSourceStepName:     ckpt.StepName,
 		ForkSideEffectMode:     mode,
-		ForkOverrides:          cleanOverrides,
+		ForkOverrides:          storedOverrides,
 		ModelID:                modelID,
 		PromptVersion:          promptVer,
 		PricingVersion:         pricingVer,
 		InputPayload:           mergedInput,
 	})
-	return forked, err
 }
 
 func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
@@ -827,6 +900,7 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 	}
 
 	var sharedCkpt *domain.Checkpoint
+	var ancestorSpans []domain.Span
 	if compare.ForkedFromCheckpointID != "" {
 		parentID := compare.ParentRunID
 		if parentID == "" {
@@ -834,25 +908,17 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 		}
 		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
 			sharedCkpt = &ck
+			if base.ParentRunID != "" && base.ParentRunID == compare.ParentRunID && base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID {
+				ancestorSpans, _ = s.ListSpans(ctx, base.ParentRunID)
+			}
 		}
 	}
-	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
+	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt, ancestorSpans), nil
 }
 
 func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
 	if in.IdempotencyKey == "" {
 		return domain.Run{}, false, errors.New("approval resolution requires non-empty idempotency_key")
-	}
-	payload, err := domain.SanitizeEventPayload(
-		domain.EventApprovalResolved,
-		domain.RedactPayload(map[string]any{
-			"approver_role": in.ApproverRole,
-			"decision":      in.Decision,
-			"reason":        in.Reason,
-		}),
-	)
-	if err != nil {
-		return domain.Run{}, false, err
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -891,6 +957,30 @@ func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInp
 
 	if run.Status != domain.RunStatusWaitingApproval {
 		return domain.Run{}, false, domain.ErrInvalidApprovalState
+	}
+
+	events, err := queryEvents(ctx, tx, in.RunID)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+	requiredRole := store.ExtractRequiredApprovalRole(events)
+	if err := store.ValidateApprovalRole(requiredRole, in.ApproverRole); err != nil {
+		return domain.Run{}, false, err
+	}
+
+	payload, err := domain.SanitizeEventPayload(
+		domain.EventApprovalResolved,
+		domain.RedactPayload(map[string]any{
+			"approver_role":   in.ApproverRole,
+			"required_role":   requiredRole,
+			"actual_role":     in.ApproverRole,
+			"actual_approver": in.ApproverSubject,
+			"decision":        in.Decision,
+			"reason":          in.Reason,
+		}),
+	)
+	if err != nil {
+		return domain.Run{}, false, err
 	}
 
 	nextStatus := domain.RunStatusQueued
@@ -1057,7 +1147,7 @@ func scanRun(row rowScanner) (domain.Run, error) {
 		&r.ID, &r.TenantID, &r.ThreadID, &r.TraceID, &r.TaskType, &r.IdempotencyKey,
 		&status, &r.LeaseOwner, &leaseExpires, &r.FencingToken,
 		&r.LastEventSeq, &r.ParentRunID, &r.ForkedFromCheckpointID,
-		&forkMode, &r.ForkOverrides,
+		&r.ForkSourceStepName, &forkMode, &r.ForkOverrides,
 		&r.ModelID, &r.PromptVersion, &r.PricingVersion,
 		&r.InputPayload, &outPayload, &r.ErrorMessage,
 		&r.CreatedAt, &r.UpdatedAt, &completedAt,

@@ -33,6 +33,7 @@ const (
 	EventLLMCallCompleted        EventType = "llm_call_completed"
 	EventLLMCallRetrying         EventType = "llm_call_retrying"
 	EventToolCallStarted         EventType = "tool_call_started"
+	EventToolTakeoverClaimed     EventType = "tool_takeover_claimed"
 	EventToolCallCompleted       EventType = "tool_call_completed"
 	EventToolCallReconciling     EventType = "tool_call_reconciling"
 	EventToolCallFailed          EventType = "tool_call_failed"
@@ -136,6 +137,7 @@ type Run struct {
 	LastEventSeq           int64
 	ParentRunID            string
 	ForkedFromCheckpointID string
+	ForkSourceStepName     string
 	ForkSideEffectMode     ForkSideEffectMode
 	ForkOverrides          json.RawMessage
 	ModelID                string

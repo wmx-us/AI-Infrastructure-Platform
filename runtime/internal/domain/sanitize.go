@@ -18,12 +18,13 @@ var eventFieldAllowlist = map[EventType]map[string]struct{}{
 	EventLLMCallCompleted:       keySet("model_id", "prompt_version", "input_tokens", "output_tokens", "latency_ms"),
 	EventLLMCallRetrying:        keySet("attempt", "delay_ms", "status_code", "reason"),
 	EventToolCallStarted:        keySet("tool_name", "args", "auth_ref"),
+	EventToolTakeoverClaimed:    keySet("tool_name", "strategy", "from_fencing_token"),
 	EventToolCallCompleted:      keySet("tool_name", "receipt", "auth_ref"),
 	EventToolCallReconciling:    keySet("strategy", "attempt", "check", "tool_name"),
 	EventToolCallFailed:         keySet("tool_name", "error", "error_code"),
 	EventCheckpointSaved:        keySet("step_name", "covered_event_seq"),
 	EventApprovalRequested:      keySet("approver_role", "reason", "auth_ref"),
-	EventApprovalResolved:       keySet("approver_role", "decision", "reason"),
+	EventApprovalResolved:       keySet("approver_role", "required_role", "actual_role", "actual_approver", "decision", "reason"),
 	EventRunNeedsReconciliation: keySet("reason", "tool_name", "step_name"),
 	EventRunCompleted:           keySet("summary"),
 	EventRunFailed:              keySet("error", "reason"),
@@ -87,7 +88,7 @@ func SanitizeEventPayload(eventType EventType, raw json.RawMessage) (json.RawMes
 				continue
 			}
 		}
-		if isSensitiveKey(k) {
+		if isSensitiveKeyWithValue(k, v) {
 			filtered[k] = "[REDACTED]"
 			continue
 		}
@@ -187,7 +188,7 @@ func redactValue(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for k, val := range typed {
-			if isSensitiveKey(k) {
+			if isSensitiveKeyWithValue(k, val) {
 				out[k] = "[REDACTED]"
 				continue
 			}
@@ -209,9 +210,12 @@ func redactValue(v any) any {
 	}
 }
 
-func isSensitiveKey(key string) bool {
+func isSensitiveKeyWithValue(key string, val any) bool {
 	lower := strings.ToLower(key)
 	if _, safe := safeTokenKeySet[lower]; safe {
+		return false
+	}
+	if strings.HasSuffix(lower, "_tokens") && isNumericVal(val) {
 		return false
 	}
 	for _, frag := range sensitiveKeyFragments {
@@ -220,4 +224,13 @@ func isSensitiveKey(key string) bool {
 		}
 	}
 	return false
+}
+
+func isNumericVal(v any) bool {
+	switch v.(type) {
+	case json.Number, int, int32, int64, uint, uint32, uint64, float32, float64:
+		return true
+	default:
+		return false
+	}
 }

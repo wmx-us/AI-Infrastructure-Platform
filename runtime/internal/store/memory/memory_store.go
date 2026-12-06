@@ -94,6 +94,7 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 		LastEventSeq:           1,
 		ParentRunID:            in.ParentRunID,
 		ForkedFromCheckpointID: in.ForkedFromCheckpointID,
+		ForkSourceStepName:     in.ForkSourceStepName,
 		ForkSideEffectMode:     forkMode,
 		ForkOverrides:          sanitizedOverrides,
 		ModelID:                in.ModelID,
@@ -237,7 +238,7 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 		return nil, domain.ErrLeaseLost
 	}
 
-	var startedEv *domain.Event
+	var startedEv, takeoverClaimedEv *domain.Event
 	for i := range s.events[req.RunID] {
 		ev := s.events[req.RunID][i]
 		if ev.IdempotencyKey != req.IdempotencyKey {
@@ -255,13 +256,65 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 			evCopy := ev
 			startedEv = &evCopy
 		}
+		if ev.EventType == domain.EventToolTakeoverClaimed && ev.FencingToken == req.FencingToken && takeoverClaimedEv == nil {
+			evCopy := ev
+			takeoverClaimedEv = &evCopy
+		}
 	}
 
 	if startedEv != nil {
+		if startedEv.FencingToken == req.FencingToken {
+			return &store.ToolClaimResult{
+				Status:       store.ToolClaimAlreadyStarted,
+				StartedEvent: startedEv,
+				LastEventSeq: run.LastEventSeq,
+			}, nil
+		}
+		if takeoverClaimedEv != nil {
+			return &store.ToolClaimResult{
+				Status:       store.ToolClaimRecoveryInFlight,
+				StartedEvent: startedEv,
+				LastEventSeq: run.LastEventSeq,
+			}, nil
+		}
+
+		now := s.now()
+		nextSeq := run.LastEventSeq + 1
+		claimPayload, err := domain.SanitizeEventPayload(
+			domain.EventToolTakeoverClaimed,
+			domain.RedactPayload(map[string]any{
+				"strategy":           "takeover_claim",
+				"from_fencing_token": startedEv.FencingToken,
+			}),
+		)
+		if err != nil {
+			return nil, err
+		}
+		claimEv := domain.Event{
+			ID:             s.seqGen.Add(1),
+			RunID:          req.RunID,
+			Seq:            nextSeq,
+			EventType:      domain.EventToolTakeoverClaimed,
+			StepName:       startedEv.StepName,
+			WorkerID:       req.WorkerID,
+			FencingToken:   req.FencingToken,
+			IdempotencyKey: req.IdempotencyKey,
+			ToolCapability: startedEv.ToolCapability,
+			Payload:        claimPayload,
+			CreatedAt:      now,
+		}
+		s.events[req.RunID] = append(s.events[req.RunID], claimEv)
+		run.LastEventSeq = nextSeq
+		run.UpdatedAt = now
+		if req.LeaseTTL > 0 {
+			exp := now.Add(req.LeaseTTL)
+			run.LeaseExpiresAt = &exp
+		}
+		s.runs[req.RunID] = run
 		return &store.ToolClaimResult{
-			Status:       store.ToolClaimAlreadyStarted,
+			Status:       store.ToolClaimRecoveryAcquired,
 			StartedEvent: startedEv,
-			LastEventSeq: run.LastEventSeq,
+			LastEventSeq: nextSeq,
 		}, nil
 	}
 
@@ -553,22 +606,26 @@ func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (st
 	return store.BuildForkPreview(runID, ckpt, evs), nil
 }
 
-func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, error) {
+func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, bool, error) {
 	mode, err := store.ValidateForkMode(in.ForkSideEffectMode)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
 	parent, err := s.GetRun(ctx, in.ParentRunID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
 	ckpt, err := s.GetCheckpoint(ctx, in.ParentRunID, in.CheckpointID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
 	}
-	mergedInput, cleanOverrides, err := store.BuildForkInputPayload(ckpt.StateSnapshot, in.InputOverrides)
+	parentEvents, err := s.ListEvents(ctx, in.ParentRunID)
 	if err != nil {
-		return domain.Run{}, err
+		return domain.Run{}, false, err
+	}
+	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt.CoveredEventSeq)
+	if err != nil {
+		return domain.Run{}, false, err
 	}
 
 	modelID := in.ModelID
@@ -584,21 +641,22 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 		pricingVer = parent.PricingVersion
 	}
 
-	forked, _, err := s.CreateRun(ctx, store.CreateRunInput{
+	return s.CreateRun(ctx, store.CreateRunInput{
 		TenantID:               parent.TenantID,
 		ThreadID:               parent.ThreadID,
 		TraceID:                fmt.Sprintf("trace-fork-%d", s.seqGen.Add(1)),
 		TaskType:               parent.TaskType,
+		IdempotencyKey:         in.IdempotencyKey,
 		ParentRunID:            parent.ID,
 		ForkedFromCheckpointID: ckpt.ID,
+		ForkSourceStepName:     ckpt.StepName,
 		ForkSideEffectMode:     mode,
-		ForkOverrides:          cleanOverrides,
+		ForkOverrides:          storedOverrides,
 		ModelID:                modelID,
 		PromptVersion:          promptVer,
 		PricingVersion:         pricingVer,
 		InputPayload:           mergedInput,
 	})
-	return forked, err
 }
 
 func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
@@ -620,6 +678,7 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 	}
 
 	var sharedCkpt *domain.Checkpoint
+	var ancestorSpans []domain.Span
 	if compare.ForkedFromCheckpointID != "" {
 		parentID := compare.ParentRunID
 		if parentID == "" {
@@ -627,26 +686,17 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 		}
 		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
 			sharedCkpt = &ck
+			if base.ParentRunID != "" && base.ParentRunID == compare.ParentRunID && base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID {
+				ancestorSpans, _ = s.ListSpans(ctx, base.ParentRunID)
+			}
 		}
 	}
-	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
+	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt, ancestorSpans), nil
 }
 
 func (s *Store) ResolveApproval(_ context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
 	if in.IdempotencyKey == "" {
 		return domain.Run{}, false, errors.New("approval resolution requires non-empty idempotency_key")
-	}
-
-	payload, err := domain.SanitizeEventPayload(
-		domain.EventApprovalResolved,
-		domain.RedactPayload(map[string]any{
-			"approver_role": in.ApproverRole,
-			"decision":      in.Decision,
-			"reason":        in.Reason,
-		}),
-	)
-	if err != nil {
-		return domain.Run{}, false, err
 	}
 
 	s.mu.Lock()
@@ -663,6 +713,26 @@ func (s *Store) ResolveApproval(_ context.Context, in store.ResolveApprovalInput
 	}
 	if run.Status != domain.RunStatusWaitingApproval {
 		return domain.Run{}, false, domain.ErrInvalidApprovalState
+	}
+
+	requiredRole := store.ExtractRequiredApprovalRole(s.events[in.RunID])
+	if err := store.ValidateApprovalRole(requiredRole, in.ApproverRole); err != nil {
+		return domain.Run{}, false, err
+	}
+
+	payload, err := domain.SanitizeEventPayload(
+		domain.EventApprovalResolved,
+		domain.RedactPayload(map[string]any{
+			"approver_role":   in.ApproverRole,
+			"required_role":   requiredRole,
+			"actual_role":     in.ApproverRole,
+			"actual_approver": in.ApproverSubject,
+			"decision":        in.Decision,
+			"reason":          in.Reason,
+		}),
+	)
+	if err != nil {
+		return domain.Run{}, false, err
 	}
 
 	now := s.now()

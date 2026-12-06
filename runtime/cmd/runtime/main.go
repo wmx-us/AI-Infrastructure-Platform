@@ -1,5 +1,5 @@
-// Command runtime provides the CLI and Phase 2 HTTP control plane entrypoint:
-// versioned migrations, run enqueueing, scoped worker pool execution, inspection, and serve.
+// Command runtime provides the CLI and Phase 2/3 HTTP control plane entrypoint:
+// versioned migrations, run enqueueing, validated worker pool execution, inspection, and serve.
 package main
 
 import (
@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,9 +21,12 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/api"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/auth"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/llm"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/migrate"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/recovery"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store/postgres"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/telemetry"
@@ -30,6 +34,11 @@ import (
 )
 
 const defaultDSN = "postgres://ai_infra:ai_infra_dev@localhost:5432/ai_infra?sslmode=disable"
+
+var supportedTaskTypes = map[string]bool{
+	"demo_echo":    true,
+	"ticket_agent": true,
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -103,7 +112,7 @@ func runEnqueue(ctx context.Context, db *sql.DB, args []string) {
 	tenant := fs.String("tenant", "default-tenant", "tenant ID")
 	thread := fs.String("thread", "default-thread", "thread ID")
 	trace := fs.String("trace", fmt.Sprintf("trace-%d", time.Now().UnixNano()), "trace ID")
-	taskType := fs.String("task-type", "default", "task type for worker routing (e.g. demo_echo)")
+	taskType := fs.String("task-type", "default", "task type for worker routing (demo_echo | ticket_agent)")
 	modelID := fs.String("model", "gpt-4.1-mini", "model ID")
 	promptVer := fs.String("prompt-version", "v1", "prompt version")
 	pricingVer := fs.String("pricing-version", "2026-12", "pricing version")
@@ -137,13 +146,32 @@ func runEnqueue(ctx context.Context, db *sql.DB, args []string) {
 	fmt.Println(string(out))
 }
 
-func newDemoPool(st store.RunStore, prefix string, concurrency int, leaseTTL time.Duration, taskTypes []string) *worker.Pool {
+func newRuntimePool(
+	st store.RunStore,
+	prefix string,
+	concurrency int,
+	leaseTTL time.Duration,
+	taskTypes []string,
+	gatewayURL string,
+) *worker.Pool {
 	exec := recovery.NewExecutor(st, recovery.Config{LeaseTTL: leaseTTL})
 	rec := telemetry.NewRecorder(st, nil)
 	driver := &cliEchoDriver{}
+	var gw *llm.GatewayClient
+	if gatewayURL != "" {
+		gw = &llm.GatewayClient{
+			BaseURL:      strings.TrimRight(gatewayURL, "/"),
+			APIKey:       os.Getenv("LLM_GATEWAY_API_KEY"),
+			PricingTable: llm.DefaultPricingTable(),
+			Policy:       retry.DefaultPolicy(),
+			Store:        st,
+			Recorder:     rec,
+			LeaseTTL:     leaseTTL,
+		}
+	}
 
 	return worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
-		if acq.Run.TaskType != "demo_echo" {
+		if !supportedTaskTypes[acq.Run.TaskType] {
 			return fmt.Errorf("no handler registered for task_type %q", acq.Run.TaskType)
 		}
 
@@ -158,8 +186,12 @@ func newDemoPool(st store.RunStore, prefix string, concurrency int, leaseTTL tim
 			PricingVersion: acq.Run.PricingVersion,
 		})
 
-		// Step 1: Pre-step checkpoint + simulated LLM planning span (skipped if forked past plan_step).
-		if acq.Run.ForkedFromCheckpointID == "" {
+		sourceStep := acq.Run.ForkSourceStepName
+		shouldRunPlan := acq.Run.ForkedFromCheckpointID == "" || sourceStep == "" || sourceStep == "plan_step"
+		shouldRunTool := shouldRunPlan || sourceStep == "tool_step"
+
+		if shouldRunPlan {
+			// Save pre-step checkpoint strictly BEFORE executing plan_step.
 			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
 				RunID:        acq.Run.ID,
 				WorkerID:     workerID,
@@ -168,76 +200,64 @@ func newDemoPool(st store.RunStore, prefix string, concurrency int, leaseTTL tim
 					StepName:      "plan_step",
 					StateSnapshot: acq.Run.InputPayload,
 				},
+			}); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+
+			if err := runPlanStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+		}
+
+		var receipt map[string]any
+		if shouldRunTool {
+			// Save pre-step checkpoint strictly BEFORE executing tool_step.
+			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
+				RunID:        acq.Run.ID,
+				WorkerID:     workerID,
+				FencingToken: acq.FencingToken,
+				Checkpoint: &store.NewCheckpoint{
+					StepName:      "tool_step",
+					StateSnapshot: acq.Run.InputPayload,
+				},
 				Events: []store.NewEvent{
-					{EventType: domain.EventStepStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"step": "plan_step", "attempt": 1})},
-					{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
-					{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25})},
+					{EventType: domain.EventStepStarted, StepName: "tool_step", Payload: domain.RedactPayload(map[string]any{"step": "tool_step", "attempt": 1})},
 				},
 			}); err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 				return err
 			}
 
-			llmSpan := rec.Start(telemetry.SpanInput{
+			toolIdemKey := store.ResolveToolIdempotencyKey(acq.Run, "tool_step")
+			toolSpan := rec.Start(telemetry.SpanInput{
 				RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-				ParentSpanID: rootSpan.SpanID(), Name: "gen_ai.plan", Kind: domain.SpanKindLLM,
-				StepName: "plan_step", GenAISystem: "openai",
-				ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+				ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
+				StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 			})
-			_, _ = llmSpan.Finish(execCtx, 320, 110, 420, nil, nil)
+			var err error
+			receipt, err = exec.ExecuteOrRecover(execCtx, recovery.ToolRequest{
+				RunID:          acq.Run.ID,
+				WorkerID:       workerID,
+				FencingToken:   acq.FencingToken,
+				StepName:       "tool_step",
+				ToolName:       "echo_tool",
+				Capability:     domain.ToolCapabilityIdempotent,
+				IdempotencyKey: toolIdemKey,
+				Args:           map[string]any{"worker": workerID, "fork_mode": string(acq.Run.ForkSideEffectMode)},
+			}, driver)
+			_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, nil)
+			if err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
 		}
 
-		// Step 2: Pre-step checkpoint before side-effect tool call (ideal Time-Travel Fork boundary).
-		if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
-			RunID:        acq.Run.ID,
-			WorkerID:     workerID,
-			FencingToken: acq.FencingToken,
-			Checkpoint: &store.NewCheckpoint{
-				StepName:      "tool_step",
-				StateSnapshot: acq.Run.InputPayload,
-			},
-			Events: []store.NewEvent{
-				{EventType: domain.EventStepStarted, StepName: "tool_step", Payload: domain.RedactPayload(map[string]any{"step": "tool_step", "attempt": 1})},
-			},
-		}); err != nil {
+		if err := runSynthesizeStep(execCtx, rec, gw, rootSpan.SpanID(), workerID, acq); err != nil {
 			_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 			return err
 		}
-
-		toolIdemKey := fmt.Sprintf("%s:tool_step", acq.Run.ID)
-		if acq.Run.ForkSideEffectMode == domain.ForkSideEffectContinueSameOperation && acq.Run.ParentRunID != "" {
-			toolIdemKey = fmt.Sprintf("%s:tool_step", acq.Run.ParentRunID)
-		}
-
-		toolSpan := rec.Start(telemetry.SpanInput{
-			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-			ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
-			StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
-		})
-		receipt, err := exec.ExecuteOrRecover(execCtx, recovery.ToolRequest{
-			RunID:          acq.Run.ID,
-			WorkerID:       workerID,
-			FencingToken:   acq.FencingToken,
-			StepName:       "tool_step",
-			ToolName:       "echo_tool",
-			Capability:     domain.ToolCapabilityIdempotent,
-			IdempotencyKey: toolIdemKey,
-			Args:           map[string]any{"worker": workerID, "fork_mode": string(acq.Run.ForkSideEffectMode)},
-		}, driver)
-		_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, nil)
-		if err != nil {
-			_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
-			return err
-		}
-
-		// Step 3: Synthesis LLM span + Run completion.
-		synthSpan := rec.Start(telemetry.SpanInput{
-			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-			ParentSpanID: rootSpan.SpanID(), Name: "gen_ai.synthesize", Kind: domain.SpanKindLLM,
-			StepName: "synthesize_step", GenAISystem: "openai",
-			ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
-		})
-		_, _ = synthSpan.Finish(execCtx, 180, 90, 260, nil, nil)
 
 		done := domain.RunStatusCompleted
 		outBytes, _ := json.Marshal(receipt)
@@ -255,7 +275,7 @@ func newDemoPool(st store.RunStore, prefix string, concurrency int, leaseTTL tim
 				},
 			},
 		})
-		_, _ = rootSpan.Finish(execCtx, 500, 200, 730, commitErr, nil)
+		_, _ = rootSpan.Finish(execCtx, 0, 0, 0, commitErr, nil)
 		return commitErr
 	}, worker.Config{
 		WorkerPrefix:  prefix,
@@ -267,6 +287,82 @@ func newDemoPool(st store.RunStore, prefix string, concurrency int, leaseTTL tim
 	})
 }
 
+func runPlanStep(
+	ctx context.Context,
+	s store.RunStore,
+	rec *telemetry.Recorder,
+	gw *llm.GatewayClient,
+	parentSpanID, workerID string,
+	acq *store.LeaseAcquisition,
+) error {
+	if acq.Run.TaskType == "ticket_agent" && gw != nil {
+		_, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+			WorkerID: workerID, FencingToken: acq.FencingToken, StepName: "plan_step",
+			ParentSpanID: parentSpanID, ModelID: acq.Run.ModelID,
+			PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+			Messages: []llm.ChatMessage{{Role: "user", Content: string(acq.Run.InputPayload)}},
+		})
+		return err
+	}
+
+	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
+		RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventStepStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"step": "plan_step", "attempt": 1})},
+			{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25})},
+		},
+	}); err != nil {
+		return err
+	}
+	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 320, 110)
+	costStatus := "unknown_pricing"
+	if known {
+		costStatus = "priced"
+	}
+	llmSpan := rec.Start(telemetry.SpanInput{
+		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+		ParentSpanID: parentSpanID, Name: "gen_ai.plan", Kind: domain.SpanKindLLM,
+		StepName: "plan_step", GenAISystem: "demo_sim",
+		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+	})
+	_, err := llmSpan.Finish(ctx, 320, 110, costMicros, nil, map[string]any{"cost_status": costStatus})
+	return err
+}
+
+func runSynthesizeStep(
+	ctx context.Context,
+	rec *telemetry.Recorder,
+	gw *llm.GatewayClient,
+	parentSpanID, workerID string,
+	acq *store.LeaseAcquisition,
+) error {
+	if acq.Run.TaskType == "ticket_agent" && gw != nil {
+		_, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+			WorkerID: workerID, FencingToken: acq.FencingToken, StepName: "synthesize_step",
+			ParentSpanID: parentSpanID, ModelID: acq.Run.ModelID,
+			PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+			Messages: []llm.ChatMessage{{Role: "user", Content: "summarize result"}},
+		})
+		return err
+	}
+	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 180, 90)
+	costStatus := "unknown_pricing"
+	if known {
+		costStatus = "priced"
+	}
+	synthSpan := rec.Start(telemetry.SpanInput{
+		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+		ParentSpanID: parentSpanID, Name: "gen_ai.synthesize", Kind: domain.SpanKindLLM,
+		StepName: "synthesize_step", GenAISystem: "demo_sim",
+		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+	})
+	_, err := synthSpan.Finish(ctx, 180, 90, costMicros, nil, map[string]any{"cost_status": costStatus})
+	return err
+}
+
 func runWorker(ctx context.Context, db *sql.DB, args []string) {
 	fs := flag.NewFlagSet("worker", flag.ExitOnError)
 	prefix := fs.String("prefix", "worker", "worker ID prefix")
@@ -274,10 +370,14 @@ func runWorker(ctx context.Context, db *sql.DB, args []string) {
 	leaseTTL := fs.Duration("lease-ttl", 15*time.Second, "run lease TTL")
 	once := fs.Bool("once", false, "process at most one run and exit")
 	taskTypesRaw := fs.String("task-types", "demo_echo", "comma-separated task_type values handled by this worker")
+	gatewayURL := fs.String("gateway-url", os.Getenv("LLM_GATEWAY_URL"), "optional OpenAI-compatible gateway URL for ticket_agent")
 	_ = fs.Parse(args)
 
-	taskTypes := parseTaskTypes(*taskTypesRaw)
-	pool := newDemoPool(postgres.New(db), *prefix, *concurrency, *leaseTTL, taskTypes)
+	taskTypes, err := parseAndValidateTaskTypes(*taskTypesRaw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	pool := newRuntimePool(postgres.New(db), *prefix, *concurrency, *leaseTTL, taskTypes, *gatewayURL)
 
 	if *once {
 		worked, err := pool.StepOnce(ctx, fmt.Sprintf("%s-1", *prefix))
@@ -297,12 +397,33 @@ func runWorker(ctx context.Context, db *sql.DB, args []string) {
 
 func runServe(ctx context.Context, db *sql.DB, args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", ":8080", "HTTP listen address")
+	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address (defaults to loopback)")
+	authModeRaw := fs.String("auth-mode", "dev_headers", "authentication mode: dev_headers | hmac_bearer")
+	hmacSecret := fs.String("hmac-secret", os.Getenv("AUTH_HMAC_SECRET"), "HMAC-SHA256 secret for hmac_bearer mode")
+	allowInsecure := fs.Bool("allow-insecure-dev-headers", false, "allow dev_headers on non-loopback address")
 	withDemoWorker := fs.Bool("with-demo-worker", true, "run embedded demo_echo worker pool")
+	taskTypesRaw := fs.String("task-types", "demo_echo", "comma-separated task_type values for embedded worker")
+	gatewayURL := fs.String("gateway-url", os.Getenv("LLM_GATEWAY_URL"), "optional OpenAI-compatible gateway URL")
 	_ = fs.Parse(args)
 
+	authMode := auth.AuthMode(*authModeRaw)
+	if authMode == auth.AuthModeDevHeaders && !isLoopbackAddr(*addr) && !*allowInsecure {
+		log.Fatalf("refusing dev_headers auth on non-loopback address %q without --allow-insecure-dev-headers (use --auth-mode hmac_bearer)", *addr)
+	}
+	if authMode == auth.AuthModeHMACBearer && *hmacSecret == "" {
+		log.Fatal("hmac_bearer mode requires --hmac-secret or AUTH_HMAC_SECRET")
+	}
+
+	taskTypes, err := parseAndValidateTaskTypes(*taskTypesRaw)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	st := postgres.New(db)
-	srv := api.NewServer(st)
+	srv := api.NewServerWithAuth(st, auth.Config{
+		Mode:       authMode,
+		HMACSecret: []byte(*hmacSecret),
+	})
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv,
@@ -310,7 +431,7 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	}
 
 	if *withDemoWorker {
-		pool := newDemoPool(st, "srv-worker", 2, 15*time.Second, []string{"demo_echo"})
+		pool := newRuntimePool(st, "srv-worker", 2, 15*time.Second, taskTypes, *gatewayURL)
 		go func() {
 			if err := pool.Run(ctx); err != nil {
 				log.Printf("embedded worker exited: %v", err)
@@ -325,7 +446,7 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("Phase 2 control plane listening on %s", *addr)
+	log.Printf("control plane listening on %s (auth_mode=%s)", *addr, authMode)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
@@ -366,17 +487,34 @@ func runInspect(ctx context.Context, db *sql.DB, args []string) {
 	fmt.Println(string(out))
 }
 
-func parseTaskTypes(raw string) []string {
+func parseAndValidateTaskTypes(raw string) ([]string, error) {
 	var taskTypes []string
 	for _, part := range strings.Split(raw, ",") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			taskTypes = append(taskTypes, trimmed)
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
 		}
+		if !supportedTaskTypes[trimmed] {
+			return nil, fmt.Errorf("unknown task_type %q: no registered handler", trimmed)
+		}
+		taskTypes = append(taskTypes, trimmed)
 	}
 	if len(taskTypes) == 0 {
-		log.Fatal("--task-types must specify at least one task_type")
+		return nil, fmt.Errorf("--task-types must specify at least one registered task_type")
 	}
-	return taskTypes
+	return taskTypes, nil
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type cliEchoDriver struct{}

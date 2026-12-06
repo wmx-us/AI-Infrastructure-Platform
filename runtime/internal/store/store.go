@@ -19,6 +19,7 @@ type CreateRunInput struct {
 	IdempotencyKey         string
 	ParentRunID            string
 	ForkedFromCheckpointID string
+	ForkSourceStepName     string
 	ForkSideEffectMode     domain.ForkSideEffectMode
 	ForkOverrides          json.RawMessage
 	ModelID                string
@@ -29,13 +30,14 @@ type CreateRunInput struct {
 
 // ForkRunInput captures parameters to fork a new run from a specific pre-step Checkpoint.
 type ForkRunInput struct {
-	ParentRunID            string
-	CheckpointID           string
-	ForkSideEffectMode     domain.ForkSideEffectMode
-	ModelID                string
-	PromptVersion          string
-	PricingVersion         string
-	InputOverrides         json.RawMessage
+	ParentRunID        string
+	CheckpointID       string
+	IdempotencyKey     string
+	ForkSideEffectMode domain.ForkSideEffectMode
+	ModelID            string
+	PromptVersion      string
+	PricingVersion     string
+	InputOverrides     json.RawMessage
 }
 
 // SideEffectStepPreview describes a side-effect tool call recorded after a checkpoint.
@@ -102,8 +104,12 @@ type ToolClaimStatus string
 const (
 	// ToolClaimAcquired means this worker atomically persisted the first tool_call_started event and may execute the tool.
 	ToolClaimAcquired ToolClaimStatus = "acquired"
-	// ToolClaimAlreadyStarted means tool_call_started already exists without completion; caller must wait or recover.
+	// ToolClaimAlreadyStarted means tool_call_started already exists under the SAME active lease; caller must wait for in-flight completion.
 	ToolClaimAlreadyStarted ToolClaimStatus = "already_started"
+	// ToolClaimRecoveryAcquired means this worker atomically claimed takeover recovery (tool_takeover_claimed) under a newer fencing_token.
+	ToolClaimRecoveryAcquired ToolClaimStatus = "recovery_acquired"
+	// ToolClaimRecoveryInFlight means another concurrent caller on the same takeover lease already claimed recovery and is actively reconciling.
+	ToolClaimRecoveryInFlight ToolClaimStatus = "recovery_in_flight"
 	// ToolClaimCompleted means tool_call_completed already exists; caller must reuse Receipt without calling the tool.
 	ToolClaimCompleted ToolClaimStatus = "completed"
 )
@@ -182,7 +188,7 @@ type RunStore interface {
 	RecordSpan(ctx context.Context, span domain.Span) error
 	ListSpans(ctx context.Context, runID string) ([]domain.Span, error)
 	ForkPreview(ctx context.Context, runID, checkpointID string) (ForkPreviewResult, error)
-	ForkRun(ctx context.Context, in ForkRunInput) (domain.Run, error)
+	ForkRun(ctx context.Context, in ForkRunInput) (domain.Run, bool, error)
 	DiffRuns(ctx context.Context, baseRunID, compareRunID string) (RunDiffResult, error)
 	ResolveApproval(ctx context.Context, in ResolveApprovalInput) (domain.Run, bool, error)
 	SaveEvalReport(ctx context.Context, report domain.EvalReport) (domain.EvalReport, error)
@@ -191,9 +197,10 @@ type RunStore interface {
 
 // ResolveApprovalInput resolves a waiting_approval run idempotently.
 type ResolveApprovalInput struct {
-	RunID          string
-	IdempotencyKey string
-	ApproverRole   string
-	Decision       string // "approved" or "rejected"
-	Reason         string
+	RunID           string
+	IdempotencyKey  string
+	ApproverRole    string
+	ApproverSubject string
+	Decision        string // "approved" or "rejected"
+	Reason          string
 }

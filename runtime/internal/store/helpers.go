@@ -20,9 +20,15 @@ func ValidateForkMode(mode domain.ForkSideEffectMode) (domain.ForkSideEffectMode
 	return "", fmt.Errorf("%w: %q", domain.ErrInvalidForkMode, mode)
 }
 
-// BuildForkInputPayload merges a checkpoint's pre-step snapshot with sanitized fork overrides
-// using json.Decoder.UseNumber() so 64-bit integer IDs remain exact.
-func BuildForkInputPayload(snapshot json.RawMessage, overrides json.RawMessage) (json.RawMessage, json.RawMessage, error) {
+// BuildForkMetadata merges a checkpoint's pre-step snapshot with sanitized fork overrides
+// and preserves inherited business operation idempotency keys across multi-generation forks.
+func BuildForkMetadata(
+	snapshot json.RawMessage,
+	overrides json.RawMessage,
+	parent domain.Run,
+	parentEvents []domain.Event,
+	coveredSeq int64,
+) (mergedInput json.RawMessage, storedOverrides json.RawMessage, err error) {
 	cleanSnap, err := domain.SanitizeJSONObject(snapshot)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkpoint snapshot: %w", err)
@@ -41,15 +47,93 @@ func BuildForkInputPayload(snapshot json.RawMessage, overrides json.RawMessage) 
 		return nil, nil, err
 	}
 
+	// Never let caller override internal inherited key tracking directly.
+	delete(overMap, "_inherited_tool_keys")
 	for k, v := range overMap {
 		baseMap[k] = v
 	}
 
-	merged, err := json.Marshal(baseMap)
+	// Collect inherited tool keys from ancestor fork_overrides plus parent's persisted tool_call_started events.
+	inherited := ExtractInheritedToolKeys(parent.ForkOverrides)
+	for _, ev := range parentEvents {
+		if ev.Seq > coveredSeq && ev.EventType == domain.EventToolCallStarted && ev.StepName != "" && ev.IdempotencyKey != "" {
+			inherited[ev.StepName] = ev.IdempotencyKey
+		}
+	}
+	if len(inherited) > 0 {
+		overMap["_inherited_tool_keys"] = inherited
+	}
+
+	mergedInput, err = json.Marshal(baseMap)
 	if err != nil {
 		return nil, nil, err
 	}
-	return merged, cleanOverrides, nil
+	storedOverrides, err = json.Marshal(overMap)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mergedInput, storedOverrides, nil
+}
+
+// ExtractInheritedToolKeys extracts the step->idempotency_key map stored in fork_overrides.
+func ExtractInheritedToolKeys(forkOverrides json.RawMessage) map[string]string {
+	out := make(map[string]string)
+	if len(bytes.TrimSpace(forkOverrides)) == 0 {
+		return out
+	}
+	var wrapper struct {
+		Inherited map[string]string `json:"_inherited_tool_keys"`
+	}
+	if err := json.Unmarshal(forkOverrides, &wrapper); err == nil && wrapper.Inherited != nil {
+		for k, v := range wrapper.Inherited {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// ResolveToolIdempotencyKey selects the deterministic operation key for a step in run:
+//   - Under continue_same_operation, preserves the original ancestor key across arbitrarily many fork generations.
+//   - Under new_operation (or non-forked run), derives a fresh key scoped to run.ID.
+func ResolveToolIdempotencyKey(run domain.Run, stepName string) string {
+	if run.ForkSideEffectMode == domain.ForkSideEffectContinueSameOperation {
+		inherited := ExtractInheritedToolKeys(run.ForkOverrides)
+		if key, ok := inherited[stepName]; ok && key != "" {
+			return key
+		}
+	}
+	return fmt.Sprintf("%s:%s", run.ID, stepName)
+}
+
+// ExtractRequiredApprovalRole returns the approver_role from the latest approval_requested event, if any.
+func ExtractRequiredApprovalRole(events []domain.Event) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].EventType != domain.EventApprovalRequested {
+			continue
+		}
+		var meta struct {
+			ApproverRole string `json:"approver_role"`
+		}
+		if err := json.Unmarshal(events[i].Payload, &meta); err == nil {
+			return meta.ApproverRole
+		}
+		return ""
+	}
+	return ""
+}
+
+// ValidateApprovalRole enforces that callerRole satisfies requiredRole.
+func ValidateApprovalRole(requiredRole, callerRole string) error {
+	if requiredRole == "" {
+		return nil
+	}
+	if requiredRole == string(domain.RoleAdmin) && callerRole != string(domain.RoleAdmin) {
+		return fmt.Errorf("%w: pending approval requires role %q, got %q", domain.ErrForbidden, requiredRole, callerRole)
+	}
+	if requiredRole != string(domain.RoleAdmin) && callerRole != requiredRole && callerRole != string(domain.RoleAdmin) {
+		return fmt.Errorf("%w: pending approval requires role %q, got %q", domain.ErrForbidden, requiredRole, callerRole)
+	}
+	return nil
 }
 
 func decodeObjectUseNumber(raw json.RawMessage) (map[string]any, error) {
@@ -97,12 +181,14 @@ func BuildForkPreview(runID string, ckpt domain.Checkpoint, events []domain.Even
 }
 
 // ComputeRunDiff computes fair Post-Fork Delta vs Effective Total (or paired full-run diff).
+// Supports both parent-vs-fork AND sibling-vs-sibling comparisons using ancestorSpans for the shared prefix.
 func ComputeRunDiff(
 	base domain.Run,
 	baseSpans []domain.Span,
 	compare domain.Run,
 	compareSpans []domain.Span,
 	sharedCkpt *domain.Checkpoint,
+	ancestorSpans []domain.Span,
 ) RunDiffResult {
 	res := RunDiffResult{
 		Mode: "full_run_paired",
@@ -124,14 +210,21 @@ func ComputeRunDiff(
 		},
 	}
 
-	if sharedCkpt != nil && compare.ForkedFromCheckpointID == sharedCkpt.ID &&
-		(compare.ParentRunID == base.ID || base.ForkedFromCheckpointID == sharedCkpt.ID) {
+	isParentToFork := sharedCkpt != nil && compare.ForkedFromCheckpointID == sharedCkpt.ID && compare.ParentRunID == base.ID
+	isSiblingPair := sharedCkpt != nil &&
+		base.ForkedFromCheckpointID != "" &&
+		base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID &&
+		base.ParentRunID != "" &&
+		base.ParentRunID == compare.ParentRunID
+
+	if isParentToFork || isSiblingPair {
 		res.Mode = "fork_aligned"
 		res.SharedCkptID = sharedCkpt.ID
 
-		if compare.ParentRunID == base.ID {
+		if isParentToFork {
 			res.BasePrefix, res.BasePostFork = splitSpansAtCheckpoint(baseSpans, sharedCkpt.CreatedAt)
 		} else {
+			res.BasePrefix, _ = splitSpansAtCheckpoint(ancestorSpans, sharedCkpt.CreatedAt)
 			res.BasePostFork = sumWorkSpans(baseSpans)
 		}
 		res.ComparePostFork = sumWorkSpans(compareSpans)

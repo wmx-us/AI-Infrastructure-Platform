@@ -1,0 +1,507 @@
+package internal_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/api"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/auth"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/llm"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/recovery"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store/memory"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/telemetry"
+)
+
+func TestHardening_ConcurrentTakeoverSingleRecoveryClaim(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := memory.New(clk.Now)
+
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	acq1, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 10*time.Second)
+
+	// Worker 1 starts queryable tool, downstream succeeds, Worker 1 crashes before saving receipt.
+	if _, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID: run.ID, WorkerID: "worker-1", FencingToken: acq1.FencingToken,
+		StepName: "create_ticket", ToolName: "ticket_api", Capability: domain.ToolCapabilityQueryable,
+		IdempotencyKey: "takeover-op-1", Payload: json.RawMessage(`{"tool_name":"ticket_api"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &simulatedTicketService{ticketsByIdem: map[string]string{"takeover-op-1": "TKT-EXISTING"}}
+
+	// Lease expires -> Worker 2 takes over (fencing_token = 2).
+	clk.Advance(15 * time.Second)
+	acq2, err := st.AcquireOrTakeoverLease(ctx, "worker-2", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two separate Executor instances on Worker 2 concurrently attempt recovery of the SAME operation!
+	lookupStarted := make(chan struct{})
+	releaseLookup := make(chan struct{})
+	blockingSvc := &blockingLookupDriver{
+		inner: svc,
+		onLookup: func() {
+			close(lookupStarted)
+			<-releaseLookup
+		},
+	}
+
+	execA := recovery.NewExecutor(st, recovery.Config{
+		ReconcileMaxChecks:  3,
+		ReconcilePollPolicy: retry.Policy{BaseDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond, MaxAttempts: 3, DisableJitter: true},
+		InFlightWaitTimeout: 2 * time.Second,
+		LeaseTTL:            30 * time.Second,
+	})
+	execB := recovery.NewExecutor(st, recovery.Config{
+		ReconcileMaxChecks:  3,
+		ReconcilePollPolicy: retry.Policy{BaseDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond, MaxAttempts: 3, DisableJitter: true},
+		InFlightWaitTimeout: 2 * time.Second,
+		LeaseTTL:            30 * time.Second,
+	})
+
+	req := recovery.ToolRequest{
+		RunID: run.ID, WorkerID: "worker-2", FencingToken: acq2.FencingToken,
+		StepName: "create_ticket", ToolName: "ticket_api",
+		Capability: domain.ToolCapabilityQueryable, IdempotencyKey: "takeover-op-1",
+	}
+
+	type res struct {
+		receipt map[string]any
+		err     error
+	}
+	chA := make(chan res, 1)
+	chB := make(chan res, 1)
+
+	go func() {
+		r, err := execA.ExecuteOrRecover(ctx, req, blockingSvc)
+		chA <- res{r, err}
+	}()
+	<-lookupStarted
+
+	go func() {
+		r, err := execB.ExecuteOrRecover(ctx, req, blockingSvc)
+		chB <- res{r, err}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseLookup)
+
+	rA := <-chA
+	rB := <-chB
+	if rA.err != nil || rB.err != nil {
+		t.Fatalf("concurrent takeover recovery failed: rA=%v rB=%v", rA.err, rB.err)
+	}
+	if rA.receipt["ticket_id"] != "TKT-EXISTING" || rB.receipt["ticket_id"] != "TKT-EXISTING" {
+		t.Fatalf("mismatched receipts: rA=%v rB=%v", rA.receipt, rB.receipt)
+	}
+	if svc.lookupCalls != 1 {
+		t.Fatalf("expected exactly 1 lookup across concurrent takeover callers, got %d", svc.lookupCalls)
+	}
+	evs, _ := st.ListEvents(ctx, run.ID)
+	if countEventType(evs, domain.EventToolTakeoverClaimed) != 1 || countEventType(evs, domain.EventToolCallCompleted) != 1 {
+		t.Fatalf("expected 1 takeover claim & 1 completion event, got %+v", evs)
+	}
+}
+
+type blockingLookupDriver struct {
+	inner    recovery.ToolDriver
+	onLookup func()
+	once     sync.Once
+}
+
+func (d *blockingLookupDriver) Execute(ctx context.Context, req recovery.ToolRequest) recovery.ToolOutcome {
+	return d.inner.Execute(ctx, req)
+}
+
+func (d *blockingLookupDriver) Lookup(ctx context.Context, req recovery.ToolRequest) recovery.LookupOutcome {
+	if d.onLookup != nil {
+		d.once.Do(d.onLookup)
+	}
+	return d.inner.Lookup(ctx, req)
+}
+
+func TestHardening_InFlightChannelWaitHonorsTimeout(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 30*time.Second)
+
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	defer close(releaseExec)
+
+	svc := &simulatedTicketService{
+		ticketsByIdem: make(map[string]string),
+		onExecute: func() {
+			close(execStarted)
+			<-releaseExec
+		},
+	}
+
+	exec := recovery.NewExecutor(st, recovery.Config{
+		InFlightWaitTimeout: 30 * time.Millisecond,
+		LeaseTTL:            30 * time.Second,
+	})
+	req := recovery.ToolRequest{
+		RunID: run.ID, WorkerID: "worker-1", FencingToken: acq.FencingToken,
+		StepName: "step", ToolName: "opaque_api", Capability: domain.ToolCapabilityOpaque,
+		IdempotencyKey: "inflight-timeout-key",
+	}
+
+	go func() { _, _ = exec.ExecuteOrRecover(ctx, req, svc) }()
+	<-execStarted
+
+	_, err := exec.ExecuteOrRecover(ctx, req, svc)
+	if !errors.Is(err, domain.ErrToolInFlight) {
+		t.Fatalf("expected ErrToolInFlight when in-flight channel wait times out, got %v", err)
+	}
+}
+
+func TestHardening_HMACAuthAndFieldLevelRBAC(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	secret := []byte("super-secret-hmac-key-for-tests")
+	srv := api.NewServerWithAuth(st, auth.Config{
+		Mode:       auth.AuthModeHMACBearer,
+		HMACSecret: secret,
+	})
+
+	parent, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t-sec", ThreadID: "th1", TraceID: "tr1",
+		InputPayload: json.RawMessage(`{"customer_email":"alice@example.com","order_id":9007199254740993}`),
+	})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second)
+	ckptRes, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: parent.ID, WorkerID: "w1", FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"secret_snapshot":"sensitive-state"}`)},
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "k1", ToolCapability: domain.ToolCapabilityIdempotent, Payload: json.RawMessage(`{"tool_name":"t","args":{"secret_arg":"abc"}}`)},
+		},
+	})
+	forked, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: parent.ID, CheckpointID: ckptRes.Checkpoint.ID,
+		InputOverrides: json.RawMessage(`{"override_field":"only-for-operators"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	viewerTok, _ := auth.SignBearerToken(domain.Principal{TenantID: "t-sec", Role: domain.RoleViewer, Subject: "v1"}, secret, time.Hour, now)
+	operatorTok, _ := auth.SignBearerToken(domain.Principal{TenantID: "t-sec", Role: domain.RoleOperator, Subject: "op1"}, secret, time.Hour, now)
+	expiredTok, _ := auth.SignBearerToken(domain.Principal{TenantID: "t-sec", Role: domain.RoleAdmin, Subject: "a1"}, secret, -time.Minute, now)
+
+	doBearer := func(method, path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Dev headers must be rejected under hmac_bearer mode; expired token rejected.
+	devReq := httptest.NewRequest("GET", "/v1/runs", nil)
+	devReq.Header.Set("X-Tenant-ID", "t-sec")
+	devReq.Header.Set("X-Role", "admin")
+	devRec := httptest.NewRecorder()
+	srv.ServeHTTP(devRec, devReq)
+	if devRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for dev headers under hmac_bearer mode, got %d", devRec.Code)
+	}
+	if rec := doBearer("GET", "/v1/runs", expiredTok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired bearer token, got %d", rec.Code)
+	}
+
+	// Viewer on list/parent/fork MUST NOT see snapshot-derived InputPayload, ForkOverrides, or tool event args.
+	for _, path := range []string{"/v1/runs", "/v1/runs/" + parent.ID, "/v1/runs/" + forked.ID} {
+		rec := doBearer("GET", path, viewerTok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("viewer %s failed: %d %s", path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "sensitive-state") || strings.Contains(body, "only-for-operators") || strings.Contains(body, "alice@example.com") || strings.Contains(body, "secret_arg") {
+			t.Fatalf("viewer %s leaked restricted checkpoint/run fields: %s", path, body)
+		}
+	}
+
+	// Operator DOES see full payload and checkpoints.
+	opRec := doBearer("GET", "/v1/runs/"+forked.ID, operatorTok)
+	if opRec.Code != http.StatusOK || !strings.Contains(opRec.Body.String(), "only-for-operators") {
+		t.Fatalf("operator expected checkpoint-derived fork input: code=%d body=%s", opRec.Code, opRec.Body.String())
+	}
+}
+
+func TestHardening_MultiGenerationForkToolKeyAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	srv := api.NewServer(st)
+
+	// Gen 1 executes tool_step and saves checkpoint before tool_step.
+	gen1, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th1", TraceID: "tr1", TaskType: "demo_echo",
+	})
+	acq1, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second)
+	ckpt1, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: gen1.ID, WorkerID: "w1", FencingToken: acq1.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"step":"pre_tool"}`)},
+	})
+	gen1Key := store.ResolveToolIdempotencyKey(gen1, "tool_step")
+	_, _ = st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID: gen1.ID, WorkerID: "w1", FencingToken: acq1.FencingToken,
+		StepName: "tool_step", ToolName: "echo_tool", Capability: domain.ToolCapabilityIdempotent,
+		IdempotencyKey: gen1Key, Payload: json.RawMessage(`{"tool_name":"echo_tool"}`),
+	})
+
+	// Gen 2 forks with continue_same_operation (plus duplicate fork idempotency check).
+	f2a := doAPIReq(t, srv, "POST", "/v1/runs/"+gen1.ID+"/fork", "t1", "operator", map[string]any{
+		"checkpoint_id":         ckpt1.Checkpoint.ID,
+		"idempotency_key":       "fork-dedup-1",
+		"fork_side_effect_mode": "continue_same_operation",
+	})
+	f2b := doAPIReq(t, srv, "POST", "/v1/runs/"+gen1.ID+"/fork", "t1", "operator", map[string]any{
+		"checkpoint_id":         ckpt1.Checkpoint.ID,
+		"idempotency_key":       "fork-dedup-1",
+		"fork_side_effect_mode": "continue_same_operation",
+	})
+	if f2a.Code != http.StatusCreated || f2b.Code != http.StatusOK {
+		t.Fatalf("expected 201 then 200 on duplicate fork request, got %d and %d", f2a.Code, f2b.Code)
+	}
+	var gen2Wrap struct {
+		Created bool       `json:"created"`
+		Run     domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(f2a.Body).Decode(&gen2Wrap)
+	gen2 := gen2Wrap.Run
+	if gen2.ForkSourceStepName != "tool_step" {
+		t.Fatalf("expected ForkSourceStepName=tool_step, got %q", gen2.ForkSourceStepName)
+	}
+	if gotKey2 := store.ResolveToolIdempotencyKey(gen2, "tool_step"); gotKey2 != gen1Key {
+		t.Fatalf("Gen 2 key mismatch: expected %s, got %s", gen1Key, gotKey2)
+	}
+
+	// Gen 2 saves its own pre-step checkpoint and completes with inherited key.
+	acq2, _ := st.AcquireOrTakeoverLease(ctx, "w2", 30*time.Second)
+	ckpt2, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: gen2.ID, WorkerID: "w2", FencingToken: acq2.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"step":"gen2_pre_tool"}`)},
+	})
+
+	// Gen 3 forks from Gen 2 BEFORE Gen 2 even runs tool_step -> MUST STILL inherit Gen 1's key!
+	gen3, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: gen2.ID, CheckpointID: ckpt2.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey3 := store.ResolveToolIdempotencyKey(gen3, "tool_step"); gotKey3 != gen1Key {
+		t.Fatalf("Gen 3 continue_same_operation drifted! expected %s, got %s", gen1Key, gotKey3)
+	}
+
+	// Gen 3b forks with new_operation -> MUST derive fresh key scoped to gen3b.ID!
+	gen3b, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: gen2.ID, CheckpointID: ckpt2.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey3b := store.ResolveToolIdempotencyKey(gen3b, "tool_step"); gotKey3b == gen1Key || !strings.HasPrefix(gotKey3b, gen3b.ID) {
+		t.Fatalf("Gen 3b new_operation must derive new key, got %s", gotKey3b)
+	}
+}
+
+func TestHardening_SiblingForkDiffIncludesAncestorPrefix(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := memory.New(clk.Now)
+	rec := telemetry.NewRecorder(st, clk.Now)
+
+	parent, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th1", TraceID: "tr-p", ModelID: "gpt-4.1-mini", PromptVersion: "v1",
+	})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second)
+
+	// Shared pre-fork prefix on parent: 100ms, 200+100=300 tokens, 420 micros.
+	spPlan := rec.Start(telemetry.SpanInput{
+		RunID: parent.ID, TenantID: "t1", TraceID: parent.TraceID,
+		Name: "gen_ai.plan", Kind: domain.SpanKindLLM, StepName: "plan_step",
+	})
+	clk.Advance(100 * time.Millisecond)
+	_, _ = spPlan.Finish(ctx, 200, 100, 420, nil, nil)
+
+	ckptRes, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: parent.ID, WorkerID: "w1", FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"ok":true}`)},
+	})
+
+	sibA, _, _ := st.ForkRun(ctx, store.ForkRunInput{ParentRunID: parent.ID, CheckpointID: ckptRes.Checkpoint.ID, ModelID: "gpt-4.1-mini", PromptVersion: "v1"})
+	sibB, _, _ := st.ForkRun(ctx, store.ForkRunInput{ParentRunID: parent.ID, CheckpointID: ckptRes.Checkpoint.ID, ModelID: "gpt-4.1", PromptVersion: "v2"})
+
+	spA := rec.Start(telemetry.SpanInput{RunID: sibA.ID, TenantID: "t1", TraceID: sibA.TraceID, Name: "gen_ai.synth", Kind: domain.SpanKindLLM})
+	clk.Advance(400 * time.Millisecond)
+	_, _ = spA.Finish(ctx, 400, 200, 800, nil, nil)
+
+	spB := rec.Start(telemetry.SpanInput{RunID: sibB.ID, TenantID: "t1", TraceID: sibB.TraceID, Name: "gen_ai.synth", Kind: domain.SpanKindLLM})
+	clk.Advance(150 * time.Millisecond)
+	_, _ = spB.Finish(ctx, 200, 100, 350, nil, nil)
+
+	diff, err := st.DiffRuns(ctx, sibA.ID, sibB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff.Mode != "fork_aligned" {
+		t.Fatalf("expected fork_aligned for sibling forks, got %s", diff.Mode)
+	}
+	if diff.BasePrefix.CostMicros != 420 || diff.BasePrefix.DurationMs != 100 {
+		t.Fatalf("sibling diff missing ancestor prefix: %+v", diff.BasePrefix)
+	}
+	if diff.EffectiveTotal.CostMicros != 770 || diff.DeltaPostFork.CostMicros != -450 {
+		t.Fatalf("unexpected sibling effective/delta cost: eff=%d delta=%d", diff.EffectiveTotal.CostMicros, diff.DeltaPostFork.CostMicros)
+	}
+}
+
+func TestHardening_ApprovalRequiresMatchingRoleAndRecordsSubject(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	srv := api.NewServer(st)
+
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second)
+	waiting := domain.RunStatusWaitingApproval
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: run.ID, WorkerID: "w1", FencingToken: acq.FencingToken, NextStatus: &waiting,
+		Events: []store.NewEvent{
+			{EventType: domain.EventApprovalRequested, StepName: "approve", Payload: domain.RedactPayload(map[string]any{"approver_role": "admin", "reason": "prod deploy"})},
+		},
+	})
+
+	// Operator MUST be rejected with 403 when pending approval requires admin!
+	opResp := doAPIReq(t, srv, "POST", "/v1/runs/"+run.ID+"/approve", "t1", "operator", map[string]any{
+		"idempotency_key": "appr-op-attempt",
+		"decision":        "approved",
+	})
+	if opResp.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when operator tries admin-only approval, got %d: %s", opResp.Code, opResp.Body.String())
+	}
+
+	// Admin succeeds and records actual_role + actual_approver.
+	req := httptest.NewRequest("POST", "/v1/runs/"+run.ID+"/approve", bytes.NewBufferString(`{"idempotency_key":"appr-admin-1","decision":"approved","reason":"lgtm"}`))
+	req.Header.Set("X-Tenant-ID", "t1")
+	req.Header.Set("X-Role", "admin")
+	req.Header.Set("X-Subject", "alice-admin")
+	req.Header.Set("Content-Type", "application/json")
+	admResp := httptest.NewRecorder()
+	srv.ServeHTTP(admResp, req)
+	if admResp.Code != http.StatusOK {
+		t.Fatalf("admin approval failed: %d %s", admResp.Code, admResp.Body.String())
+	}
+
+	evs, _ := st.ListEvents(ctx, run.ID)
+	lastEv := evs[len(evs)-1]
+	if !strings.Contains(string(lastEv.Payload), `"actual_approver":"alice-admin"`) || !strings.Contains(string(lastEv.Payload), `"required_role":"admin"`) {
+		t.Fatalf("approval_resolved missing approver provenance: %s", lastEv.Payload)
+	}
+
+	// Stale callback with new key after run is no longer waiting_approval -> 400 ErrInvalidApprovalState.
+	staleResp := doAPIReq(t, srv, "POST", "/v1/runs/"+run.ID+"/approve", "t1", "admin", map[string]any{
+		"idempotency_key": "appr-stale-new-key",
+		"decision":        "rejected",
+	})
+	if staleResp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for stale approval callback on non-waiting run, got %d", staleResp.Code)
+	}
+}
+
+func TestHardening_EvalReportPreservesNumericTokensAndGatewayPricing(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	srv := api.NewServer(st)
+
+	// 1. Eval report preserves numeric *_tokens while redacting api_key.
+	postRec := doAPIReq(t, srv, "POST", "/v1/eval-reports", "t1", "eval_exporter", map[string]any{
+		"dataset_version":   "2026-12-v1",
+		"comparison_mode":   "full_run_paired",
+		"base_label":        "v1",
+		"compare_label":     "v2",
+		"base_model_id":     "gpt-4.1-mini",
+		"compare_model_id":  "gpt-4.1",
+		"base_prompt_ver":   "v1",
+		"compare_prompt_ver": "v2",
+		"pricing_version":   "2026-12",
+		"case_count":        35,
+		"base_accuracy":     0.85,
+		"compare_accuracy":  0.97,
+		"summary_payload": map[string]any{
+			"delta_total_tokens": -150,
+			"total_input_tokens": 7000,
+			"api_key":            "secret-leak",
+		},
+	})
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("save eval report failed: %d %s", postRec.Code, postRec.Body.String())
+	}
+	getRec := doAPIReq(t, srv, "GET", "/v1/eval-reports", "t1", "viewer", nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("list eval reports failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	body := getRec.Body.String()
+	if !strings.Contains(body, `"delta_total_tokens":-150`) || !strings.Contains(body, `"total_input_tokens":7000`) {
+		t.Fatalf("numeric token metrics corrupted or redacted: %s", body)
+	}
+	if strings.Contains(body, "secret-leak") || !strings.Contains(body, `"[REDACTED]"`) {
+		t.Fatalf("api_key secret not redacted in eval report: %s", body)
+	}
+
+	// 2. Gateway pricing table computes cost_micros when known and flags unknown_pricing when missing.
+	rec := telemetry.NewRecorder(st, nil)
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th-gw", TraceID: "tr-gw"})
+	gw := &llm.GatewayClient{
+		BaseURL:      "http://gw.local",
+		PricingTable: llm.DefaultPricingTable(),
+		Recorder:     rec,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500}}`)),
+				}, nil
+			}),
+		},
+	}
+
+	pricedResp, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+		RunID: run.ID, TenantID: "t1", TraceID: "tr-gw", StepName: "s1",
+		ModelID: "gpt-4.1", PricingVersion: "2026-12",
+	})
+	if err != nil || !pricedResp.CostKnown || pricedResp.CostMicros != 6000 {
+		t.Fatalf("expected priced cost_micros=6000, got resp=%+v err=%v", pricedResp, err)
+	}
+	unknownResp, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+		RunID: run.ID, TenantID: "t1", TraceID: "tr-gw", StepName: "s2",
+		ModelID: "unpriced-model", PricingVersion: "2026-12",
+	})
+	if err != nil || unknownResp.CostKnown || unknownResp.CostMicros != 0 {
+		t.Fatalf("expected CostKnown=false for unknown pricing, got resp=%+v err=%v", unknownResp, err)
+	}
+	spans, _ := st.ListSpans(ctx, run.ID)
+	if !strings.Contains(string(spans[0].Attributes), `"cost_status":"priced"`) || !strings.Contains(string(spans[1].Attributes), `"cost_status":"unknown_pricing"`) {
+		t.Fatalf("span cost_status attributes missing: s0=%s s1=%s", spans[0].Attributes, spans[1].Attributes)
+	}
+}
