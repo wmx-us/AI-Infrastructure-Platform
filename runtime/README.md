@@ -27,3 +27,20 @@
 - **OTel GenAI 规范埋点**：记录每步耗时、Token 消耗、错误、统一 `TraceID` 以及模型/Prompt/计价版本。
 - **Time-Travel Fork 接口**：首版仅在明确 `Checkpoint` 节点开放 Fork；加载该步执行前快照、应用参数覆盖并派生新 `run`（记录 `parent_run_id` 与 `forked_from_checkpoint_id`），重放分叉点之后调用。
 - **全量故障注入验收**：在 Phase 1 强杀接管基础上，完成 HTTP 429 退避、MCP 工具超时取消、人工审批挂起 24 小时释放 Worker、重复回调幂等测试。
+
+## 快速运行与测试
+
+```bash
+# 1. 单元测试与故障注入组合测试
+go test -v -race ./...
+
+# 2. PostgreSQL 16 集成测试（需先启动 deploy/docker-compose.yml 中的 postgres）
+DATABASE_URL="postgres://ai_infra:ai_infra_dev@localhost:5432/ai_infra?sslmode=disable" \
+  go test -tags=integration -count=1 -v -race ./...
+
+# 3. CLI 入口运行
+go run ./cmd/runtime migrate --dir migrations
+go run ./cmd/runtime enqueue --tenant demo --idempotency-key demo-1 --input '{"issue":"test"}'
+go run ./cmd/runtime worker --once --prefix cli-worker
+go run ./cmd/runtime inspect --run-id <RUN_ID>
+```

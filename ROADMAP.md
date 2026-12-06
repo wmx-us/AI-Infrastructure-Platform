@@ -21,7 +21,7 @@
     - `Thread`（会话/执行线程边界）
     - `Checkpoint`（确定性状态快照）
     - `Pending Writes`（在途写入与断点恢复一致性）
-- [ ] **2. 设计并落地核心数据表（Go + PostgreSQL）**
+- [x] **2. 设计并落地核心数据表（Go + PostgreSQL）**
   - 在 `runtime/` 中建立最核心的 3 张表结构与迁移脚本：
     - `runs`：任务主表（状态、元数据、幂等键、租户/`TraceID`、`lease_owner`/`lease_expires_at`/`fencing_token`、`last_event_seq`、`parent_run_id`/`forked_from_checkpoint_id`）
     - `events`：不可变事件流（单调序列号 `seq`、事件类型、工具调用前意图与幂等键、脱敏后的模型输出与工具回执）
@@ -34,13 +34,13 @@
 ## 阶段详细检查表
 
 ### Phase 1（Weeks 1–4）：持久化运行时底座（`runtime/`）
-- [ ] 完成 PostgreSQL `runs` / `events` / `checkpoints` Schema 与 Go 数据访问层（抢占时单条 `UPDATE` 同时校验状态 + 租约到期 + 旧 `fencing_token`；提交时锁行或条件更新校验所有权，失败整笔回滚）
-- [ ] 实现基于数据库/队列的 Worker Pool，支持租约续期、信号监听与优雅退出（Graceful Shutdown）
-- [ ] 统一同 Worker 重试与跨 Worker 接管恢复规则：纯读/LLM 调用走 HTTP 429 / 5xx 指数退避；副作用工具调用前落盘 `idempotency_key`，按“复用原键 / 仅在确认未生效时重发（查空继续核对、超限入 `needs_reconciliation`）/ 直接待核对”三路决策
-- [ ] **Phase 1 前置组合故障验收**：
+- [x] 完成 PostgreSQL `runs` / `events` / `checkpoints` Schema 与 Go 数据访问层（抢占时单条 `UPDATE` 同时校验状态 + 租约到期 + 旧 `fencing_token`；提交时锁行或条件更新校验所有权，失败整笔回滚）
+- [x] 实现基于数据库/队列的 Worker Pool，支持租约续期、信号监听与优雅退出（Graceful Shutdown）
+- [x] 统一同 Worker 重试与跨 Worker 接管恢复规则：纯读/LLM 调用走 HTTP 429 / 5xx 指数退避（退避策略已实现；真实模型网关 HTTP 429 链路待接入网关验证）；副作用工具调用前落盘 `idempotency_key`，按“复用原键 / 仅在确认未生效时重发（查空继续核对、超限入 `needs_reconciliation`）/ 直接待核对”三路决策
+- [x] **Phase 1 前置组合故障验收**：
   - 强杀接管：幂等模拟工单建单成功、回执未落盘时强杀 Worker，第二 Worker 接管完成且下游仅 1 单、`events` 还原交接；
-  - 所有权校验：暂停 Worker A → Worker B 接管 → 恢复 A，验证 A 迟到提交新增 0 条事件、0 个快照；
-  - 延迟回执：模拟建单成功 → 返回 5xx → 首次查空 → 随后查到回执，验证下游始终只有 1 张工单
+  - 所有权校验：暂停 Worker A → Worker B 接管 → 恢复 A，验证 A 迟到提交新增 0 条事件、0 个快照（已在内存与 PostgreSQL 16 双 Worker 实测通过）；
+  - 延迟回执：模拟建单成功 → 返回 5xx → 首次查空 → 随后查到回执，验证下游始终只有 1 张工单（已在内存与 PostgreSQL 16 实测通过）
 
 ### Phase 2（Weeks 5–8）：可观测性与时间旅行（`console/` + `runtime/`）
 - [ ] 在运行时注入 OpenTelemetry GenAI 语义规范埋点（`TraceID`、Span、耗时、Token、异常、模型/Prompt/计价版本）
