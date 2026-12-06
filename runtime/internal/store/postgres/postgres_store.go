@@ -18,6 +18,7 @@ import (
 const runSelectCols = `id, tenant_id, thread_id, trace_id, task_type, COALESCE(idempotency_key, ''),
        status, COALESCE(lease_owner, ''), lease_expires_at, fencing_token,
        last_event_seq, COALESCE(parent_run_id::text, ''), COALESCE(forked_from_checkpoint_id::text, ''),
+       fork_side_effect_mode, fork_overrides,
        COALESCE(model_id, ''), COALESCE(prompt_version, ''), COALESCE(pricing_version, ''),
        input_payload, output_payload, COALESCE(error_message, ''),
        created_at, updated_at, completed_at`
@@ -36,6 +37,14 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 	sanitizedInput, err := domain.SanitizeJSONObject(in.InputPayload)
 	if err != nil {
 		return domain.Run{}, false, fmt.Errorf("input_payload: %w", err)
+	}
+	forkMode, err := store.ValidateForkMode(in.ForkSideEffectMode)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+	sanitizedOverrides, err := domain.SanitizeJSONObject(in.ForkOverrides)
+	if err != nil {
+		return domain.Run{}, false, fmt.Errorf("fork_overrides: %w", err)
 	}
 
 	taskType := in.TaskType
@@ -67,18 +76,21 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 		INSERT INTO runs (
 			tenant_id, thread_id, trace_id, task_type, idempotency_key, status,
 			fencing_token, last_event_seq, parent_run_id, forked_from_checkpoint_id,
+			fork_side_effect_mode, fork_overrides,
 			model_id, prompt_version, pricing_version, input_payload
 		)
 		VALUES (
 			$1, $2, $3, $4, NULLIF($5, ''), 'queued',
 			0, 1, NULLIF($6, '')::uuid, NULLIF($7, '')::uuid,
-			NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), $11::jsonb
+			$8, $9::jsonb,
+			NULLIF($10, ''), NULLIF($11, ''), NULLIF($12, ''), $13::jsonb
 		)
 		ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL
 		DO NOTHING
 		RETURNING `+runSelectCols,
 		in.TenantID, in.ThreadID, in.TraceID, taskType, in.IdempotencyKey,
 		in.ParentRunID, in.ForkedFromCheckpointID,
+		string(forkMode), string(sanitizedOverrides),
 		in.ModelID, in.PromptVersion, in.PricingVersion, string(sanitizedInput)))
 	if errors.Is(err, sql.ErrNoRows) && in.IdempotencyKey != "" {
 		existing, fetchErr := scanRun(tx.QueryRowContext(ctx, `
@@ -620,6 +632,213 @@ func (s *Store) ListCheckpoints(ctx context.Context, runID string) ([]domain.Che
 	return out, rows.Err()
 }
 
+func (s *Store) ListRuns(ctx context.Context, tenantID string, limit int) ([]domain.Run, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if tenantID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT `+runSelectCols+`
+			FROM runs
+			ORDER BY created_at DESC
+			LIMIT $1
+		`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT `+runSelectCols+`
+			FROM runs
+			WHERE tenant_id = $1
+			ORDER BY created_at DESC
+			LIMIT $2
+		`, tenantID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.Run
+	for rows.Next() {
+		r, scanErr := scanRun(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetCheckpoint(ctx context.Context, runID, checkpointID string) (domain.Checkpoint, error) {
+	var c domain.Checkpoint
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id::text, run_id::text, thread_id, step_name, covered_event_seq,
+		       state_snapshot, pending_writes, COALESCE(parent_checkpoint_id::text, ''), created_at
+		FROM checkpoints
+		WHERE run_id = $1 AND id = $2::uuid
+	`, runID, checkpointID).Scan(&c.ID, &c.RunID, &c.ThreadID, &c.StepName, &c.CoveredEventSeq,
+		&c.StateSnapshot, &c.PendingWrites, &c.ParentCheckpointID, &c.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Checkpoint{}, domain.ErrInvalidCheckpoint
+	}
+	return c, err
+}
+
+func (s *Store) RecordSpan(ctx context.Context, span domain.Span) error {
+	attrs, err := domain.SanitizeJSONObject(span.Attributes)
+	if err != nil {
+		return fmt.Errorf("span attributes: %w", err)
+	}
+	safeErr := domain.SanitizeErrorMessage(span.ErrorMessage)
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO spans (
+			run_id, tenant_id, trace_id, span_id, parent_span_id, name, span_kind,
+			step_name, status, gen_ai_system, model_id, prompt_version, pricing_version,
+			input_tokens, output_tokens, cost_micros, error_message, attributes,
+			started_at, ended_at, duration_ms
+		)
+		VALUES (
+			$1::uuid, $2, $3, $4, NULLIF($5, ''), $6, $7,
+			NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, ''), NULLIF($12, ''), NULLIF($13, ''),
+			$14, $15, $16, NULLIF($17, ''), $18::jsonb,
+			$19, $20, $21
+		)
+	`, span.RunID, span.TenantID, span.TraceID, span.SpanID, span.ParentSpanID, span.Name, string(span.SpanKind),
+		span.StepName, string(span.Status), span.GenAISystem, span.ModelID, span.PromptVersion, span.PricingVersion,
+		span.InputTokens, span.OutputTokens, span.CostMicros, safeErr, string(attrs),
+		span.StartedAt, span.EndedAt, span.DurationMs)
+	return err
+}
+
+func (s *Store) ListSpans(ctx context.Context, runID string) ([]domain.Span, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id::text, run_id::text, tenant_id, trace_id, span_id, COALESCE(parent_span_id, ''),
+		       name, span_kind, COALESCE(step_name, ''), status,
+		       COALESCE(gen_ai_system, ''), COALESCE(model_id, ''), COALESCE(prompt_version, ''), COALESCE(pricing_version, ''),
+		       input_tokens, output_tokens, cost_micros, COALESCE(error_message, ''),
+		       attributes, started_at, ended_at, duration_ms, created_at
+		FROM spans
+		WHERE run_id = $1::uuid
+		ORDER BY started_at ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.Span
+	for rows.Next() {
+		var sp domain.Span
+		var kindStr, statusStr string
+		if scanErr := rows.Scan(
+			&sp.ID, &sp.RunID, &sp.TenantID, &sp.TraceID, &sp.SpanID, &sp.ParentSpanID,
+			&sp.Name, &kindStr, &sp.StepName, &statusStr,
+			&sp.GenAISystem, &sp.ModelID, &sp.PromptVersion, &sp.PricingVersion,
+			&sp.InputTokens, &sp.OutputTokens, &sp.CostMicros, &sp.ErrorMessage,
+			&sp.Attributes, &sp.StartedAt, &sp.EndedAt, &sp.DurationMs, &sp.CreatedAt,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		sp.SpanKind = domain.SpanKind(kindStr)
+		sp.Status = domain.SpanStatus(statusStr)
+		out = append(out, sp)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (store.ForkPreviewResult, error) {
+	ckpt, err := s.GetCheckpoint(ctx, runID, checkpointID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
+	evs, err := s.ListEvents(ctx, runID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
+	return store.BuildForkPreview(runID, ckpt, evs), nil
+}
+
+func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, error) {
+	mode, err := store.ValidateForkMode(in.ForkSideEffectMode)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	parent, err := s.GetRun(ctx, in.ParentRunID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	ckpt, err := s.GetCheckpoint(ctx, in.ParentRunID, in.CheckpointID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	mergedInput, cleanOverrides, err := store.BuildForkInputPayload(ckpt.StateSnapshot, in.InputOverrides)
+	if err != nil {
+		return domain.Run{}, err
+	}
+
+	modelID := in.ModelID
+	if modelID == "" {
+		modelID = parent.ModelID
+	}
+	promptVer := in.PromptVersion
+	if promptVer == "" {
+		promptVer = parent.PromptVersion
+	}
+	pricingVer := in.PricingVersion
+	if pricingVer == "" {
+		pricingVer = parent.PricingVersion
+	}
+
+	forked, _, err := s.CreateRun(ctx, store.CreateRunInput{
+		TenantID:               parent.TenantID,
+		ThreadID:               parent.ThreadID,
+		TraceID:                fmt.Sprintf("trace-fork-%d", time.Now().UTC().UnixNano()),
+		TaskType:               parent.TaskType,
+		ParentRunID:            parent.ID,
+		ForkedFromCheckpointID: ckpt.ID,
+		ForkSideEffectMode:     mode,
+		ForkOverrides:          cleanOverrides,
+		ModelID:                modelID,
+		PromptVersion:          promptVer,
+		PricingVersion:         pricingVer,
+		InputPayload:           mergedInput,
+	})
+	return forked, err
+}
+
+func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
+	base, err := s.GetRun(ctx, baseRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	compare, err := s.GetRun(ctx, compareRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	baseSpans, err := s.ListSpans(ctx, baseRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	compareSpans, err := s.ListSpans(ctx, compareRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+
+	var sharedCkpt *domain.Checkpoint
+	if compare.ForkedFromCheckpointID != "" {
+		parentID := compare.ParentRunID
+		if parentID == "" {
+			parentID = base.ID
+		}
+		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
+			sharedCkpt = &ck
+		}
+	}
+	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
+}
+
 type rowQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
@@ -674,15 +893,20 @@ func queryLatestCheckpoint(ctx context.Context, q interface {
 	return &c, nil
 }
 
-func scanRun(row *sql.Row) (domain.Run, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRun(row rowScanner) (domain.Run, error) {
 	var r domain.Run
-	var status string
+	var status, forkMode string
 	var outPayload []byte
 	var leaseExpires, completedAt sql.NullTime
 	err := row.Scan(
 		&r.ID, &r.TenantID, &r.ThreadID, &r.TraceID, &r.TaskType, &r.IdempotencyKey,
 		&status, &r.LeaseOwner, &leaseExpires, &r.FencingToken,
 		&r.LastEventSeq, &r.ParentRunID, &r.ForkedFromCheckpointID,
+		&forkMode, &r.ForkOverrides,
 		&r.ModelID, &r.PromptVersion, &r.PricingVersion,
 		&r.InputPayload, &outPayload, &r.ErrorMessage,
 		&r.CreatedAt, &r.UpdatedAt, &completedAt,
@@ -691,6 +915,7 @@ func scanRun(row *sql.Row) (domain.Run, error) {
 		return domain.Run{}, fmt.Errorf("scan run: %w", err)
 	}
 	r.Status = domain.RunStatus(status)
+	r.ForkSideEffectMode = domain.ForkSideEffectMode(forkMode)
 	if leaseExpires.Valid {
 		t := leaseExpires.Time
 		r.LeaseExpiresAt = &t

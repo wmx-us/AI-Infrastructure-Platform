@@ -32,6 +32,7 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store/postgres"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/telemetry"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/worker"
 )
 
@@ -437,13 +438,13 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 		t.Fatalf("insert historical 0001 run failed: %v", err)
 	}
 
-	// 2. Upgrade from 0001 -> 0002 -> 0003 incrementally, then re-run migrate (must be idempotent).
+	// 2. Upgrade from 0001 -> 0002 -> 0003 -> 0004 incrementally, then re-run migrate (must be idempotent).
 	applied, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 2 {
-		t.Fatalf("expected 2 incremental migrations (0002 & 0003), got %v", applied)
+	if len(applied) != 3 {
+		t.Fatalf("expected 3 incremental migrations (0002, 0003, 0004), got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -570,5 +571,119 @@ func TestPostgresIntegration_QueryableDelayedReceiptAndUniqueClaim(t *testing.T)
 	finalRun, _ := st.GetRun(ctx, run.ID)
 	if finalRun.Status != domain.RunStatusCompleted {
 		t.Fatalf("expected completed run, got %s", finalRun.Status)
+	}
+}
+
+func TestPostgresIntegration_SpansForkPreviewAndAlignedDiff(t *testing.T) {
+	db, _ := openIsolatedTestDB(t, true, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st := postgres.New(db)
+	rec := telemetry.NewRecorder(st, nil)
+
+	parent, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID:       "pg-t2",
+		ThreadID:       "pg-th2",
+		TraceID:        "pg-tr-parent",
+		TaskType:       "demo_echo",
+		ModelID:        "gpt-4.1-mini",
+		PromptVersion:  "v1",
+		PricingVersion: "2026-12",
+		InputPayload:   json.RawMessage(`{"order_id":9007199254740993,"prompt":"v1"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acq, err := st.AcquireOrTakeoverLease(ctx, "pg-w1", 5*time.Second, "demo_echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sp1 := rec.Start(telemetry.SpanInput{
+		RunID: parent.ID, TenantID: "pg-t2", TraceID: parent.TraceID,
+		Name: "gen_ai.plan", Kind: domain.SpanKindLLM, StepName: "plan_step",
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+	})
+	time.Sleep(15 * time.Millisecond)
+	if _, err := sp1.Finish(ctx, 100, 50, 200, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	resCkpt, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        parent.ID,
+		WorkerID:     "pg-w1",
+		FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{
+			StepName:      "tool_step",
+			StateSnapshot: json.RawMessage(`{"order_id":9007199254740993,"prompt":"v1"}`),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	if _, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID: parent.ID, WorkerID: "pg-w1", FencingToken: acq.FencingToken,
+		StepName: "tool_step", ToolName: "echo_tool", Capability: domain.ToolCapabilityIdempotent,
+		IdempotencyKey: "pg-parent-tool", Payload: json.RawMessage(`{"tool_name":"echo_tool"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sp2 := rec.Start(telemetry.SpanInput{
+		RunID: parent.ID, TenantID: "pg-t2", TraceID: parent.TraceID,
+		Name: "gen_ai.synth", Kind: domain.SpanKindLLM, StepName: "synth_step",
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+	})
+	if _, err := sp2.Finish(ctx, 400, 200, 800, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	done := domain.RunStatusCompleted
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: parent.ID, WorkerID: "pg-w1", FencingToken: acq.FencingToken, NextStatus: &done,
+	})
+
+	preview, err := st.ForkPreview(ctx, parent.ID, resCkpt.Checkpoint.ID)
+	if err != nil {
+		t.Fatalf("fork preview: %v", err)
+	}
+	if len(preview.ReexecutedSideEffectSteps) != 1 || preview.ReexecutedSideEffectSteps[0].ToolName != "echo_tool" {
+		t.Fatalf("unexpected fork preview: %+v", preview)
+	}
+
+	forked, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID:        parent.ID,
+		CheckpointID:       resCkpt.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+		ModelID:            "gpt-4.1",
+		PromptVersion:      "v2",
+		InputOverrides:     json.RawMessage(`{"prompt":"v2"}`),
+	})
+	if err != nil {
+		t.Fatalf("fork run: %v", err)
+	}
+	if !strings.Contains(string(forked.InputPayload), "9007199254740993") {
+		t.Fatalf("64-bit integer lost in PG fork: %s", forked.InputPayload)
+	}
+
+	spFork := rec.Start(telemetry.SpanInput{
+		RunID: forked.ID, TenantID: "pg-t2", TraceID: forked.TraceID,
+		Name: "gen_ai.synth", Kind: domain.SpanKindLLM, StepName: "synth_step",
+		ModelID: "gpt-4.1", PromptVersion: "v2", PricingVersion: "2026-12",
+	})
+	if _, err := spFork.Finish(ctx, 200, 100, 350, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, err := st.DiffRuns(ctx, parent.ID, forked.ID)
+	if err != nil {
+		t.Fatalf("diff runs: %v", err)
+	}
+	if diff.Mode != "fork_aligned" || diff.BasePrefix.CostMicros != 200 || diff.BasePostFork.CostMicros != 800 || diff.ComparePostFork.CostMicros != 350 {
+		t.Fatalf("unexpected PG aligned diff: %+v", diff)
 	}
 }

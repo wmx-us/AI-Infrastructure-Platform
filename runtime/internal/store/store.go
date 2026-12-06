@@ -19,10 +19,73 @@ type CreateRunInput struct {
 	IdempotencyKey         string
 	ParentRunID            string
 	ForkedFromCheckpointID string
+	ForkSideEffectMode     domain.ForkSideEffectMode
+	ForkOverrides          json.RawMessage
 	ModelID                string
 	PromptVersion          string
 	PricingVersion         string
 	InputPayload           json.RawMessage
+}
+
+// ForkRunInput captures parameters to fork a new run from a specific pre-step Checkpoint.
+type ForkRunInput struct {
+	ParentRunID            string
+	CheckpointID           string
+	ForkSideEffectMode     domain.ForkSideEffectMode
+	ModelID                string
+	PromptVersion          string
+	PricingVersion         string
+	InputOverrides         json.RawMessage
+}
+
+// SideEffectStepPreview describes a side-effect tool call recorded after a checkpoint.
+type SideEffectStepPreview struct {
+	Seq            int64                 `json:"seq"`
+	StepName       string                `json:"step_name"`
+	ToolName       string                `json:"tool_name"`
+	Capability     domain.ToolCapability `json:"capability"`
+	IdempotencyKey string                `json:"idempotency_key"`
+}
+
+// ForkPreviewResult summarizes what will happen if a run is forked from CheckpointID.
+type ForkPreviewResult struct {
+	ParentRunID                string                  `json:"parent_run_id"`
+	CheckpointID               string                  `json:"checkpoint_id"`
+	StepName                   string                  `json:"step_name"`
+	CoveredEventSeq            int64                   `json:"covered_event_seq"`
+	ReexecutedSideEffectSteps  []SideEffectStepPreview `json:"reexecuted_side_effect_steps"`
+}
+
+// SpanTotals aggregates duration, tokens, and micro-USD cost over a slice of spans.
+type SpanTotals struct {
+	DurationMs   int64 `json:"duration_ms"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	CostMicros   int64 `json:"cost_micros"`
+	SpanCount    int   `json:"span_count"`
+}
+
+// RunVersionMetadata records model, prompt, and pricing versions for fair comparison.
+type RunVersionMetadata struct {
+	RunID                  string `json:"run_id"`
+	Status                 string `json:"status"`
+	ModelID                string `json:"model_id"`
+	PromptVersion          string `json:"prompt_version"`
+	PricingVersion         string `json:"pricing_version"`
+	ForkedFromCheckpointID string `json:"forked_from_checkpoint_id,omitempty"`
+}
+
+// RunDiffResult compares a base run against a compare run using aligned baselines.
+type RunDiffResult struct {
+	Mode            string             `json:"mode"` // "fork_aligned" or "full_run_paired"
+	SharedCkptID    string             `json:"shared_checkpoint_id,omitempty"`
+	Base            RunVersionMetadata `json:"base"`
+	Compare         RunVersionMetadata `json:"compare"`
+	BasePrefix      SpanTotals         `json:"base_prefix"`
+	BasePostFork    SpanTotals         `json:"base_post_fork"`
+	ComparePostFork SpanTotals         `json:"compare_post_fork"`
+	EffectiveTotal  SpanTotals         `json:"effective_total"`
+	DeltaPostFork   SpanTotals         `json:"delta_post_fork"` // compare_post_fork - base_post_fork
 }
 
 // LeaseAcquisition captures the active lease ownership granted to a worker.
@@ -39,7 +102,7 @@ type ToolClaimStatus string
 const (
 	// ToolClaimAcquired means this worker atomically persisted the first tool_call_started event and may execute the tool.
 	ToolClaimAcquired ToolClaimStatus = "acquired"
-	// ToolClaimAlreadyStarted means tool_call_started already exists without completion; caller must enter recovery using StartedEvent.
+	// ToolClaimAlreadyStarted means tool_call_started already exists without completion; caller must wait or recover.
 	ToolClaimAlreadyStarted ToolClaimStatus = "already_started"
 	// ToolClaimCompleted means tool_call_completed already exists; caller must reuse Receipt without calling the tool.
 	ToolClaimCompleted ToolClaimStatus = "completed"
@@ -104,33 +167,21 @@ type CommitResult struct {
 	Checkpoint   *domain.Checkpoint
 }
 
-// RunStore abstracts durable run, event log, and checkpoint persistence.
+// RunStore abstracts durable run, event log, checkpoint, and OTel span persistence.
 type RunStore interface {
-	// CreateRun inserts a queued run or returns the existing run if (tenant_id, idempotency_key) matches.
 	CreateRun(ctx context.Context, in CreateRunInput) (domain.Run, bool, error)
-
-	// AcquireOrTakeoverLease atomically claims a queued run or a running run whose lease has expired.
-	// If taskTypes is non-empty, only runs matching one of those task_type values are eligible.
 	AcquireOrTakeoverLease(ctx context.Context, workerID string, leaseTTL time.Duration, taskTypes ...string) (*LeaseAcquisition, error)
-
-	// RenewLease extends lease_expires_at only if workerID and fencingToken still own the running run.
 	RenewLease(ctx context.Context, runID, workerID string, fencingToken int64, leaseTTL time.Duration) error
-
-	// ClaimOrLoadToolCall locks the run row, verifies lease ownership, and atomically checks or inserts
-	// tool_call_started for (run_id, idempotency_key), preventing duplicate external tool executions.
 	ClaimOrLoadToolCall(ctx context.Context, req ClaimToolCallRequest) (*ToolClaimResult, error)
-
-	// CommitTransaction verifies ownership (SELECT ... FOR UPDATE / conditional check),
-	// sanitizes and appends events with monotonic seq, updates run state, and optionally writes a checkpoint.
-	// If ownership fails, the entire transaction rolls back with zero persisted side effects.
 	CommitTransaction(ctx context.Context, req CommitRequest) (*CommitResult, error)
-
-	// GetRun retrieves a run by ID.
 	GetRun(ctx context.Context, runID string) (domain.Run, error)
-
-	// ListEvents retrieves all immutable events for a run ordered by seq ascending.
+	ListRuns(ctx context.Context, tenantID string, limit int) ([]domain.Run, error)
 	ListEvents(ctx context.Context, runID string) ([]domain.Event, error)
-
-	// ListCheckpoints retrieves all checkpoints for a run ordered by covered_event_seq ascending.
 	ListCheckpoints(ctx context.Context, runID string) ([]domain.Checkpoint, error)
+	GetCheckpoint(ctx context.Context, runID, checkpointID string) (domain.Checkpoint, error)
+	RecordSpan(ctx context.Context, span domain.Span) error
+	ListSpans(ctx context.Context, runID string) ([]domain.Span, error)
+	ForkPreview(ctx context.Context, runID, checkpointID string) (ForkPreviewResult, error)
+	ForkRun(ctx context.Context, in ForkRunInput) (domain.Run, error)
+	DiffRuns(ctx context.Context, baseRunID, compareRunID string) (RunDiffResult, error)
 }

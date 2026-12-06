@@ -26,6 +26,7 @@ type Store struct {
 	idempotency map[string]string // tenant_id + "\x00" + idempotency_key -> run_id
 	events      map[string][]domain.Event
 	checkpoints map[string][]domain.Checkpoint
+	spans       map[string][]domain.Span
 }
 
 // New creates a transactional memory store. If nowFn is nil, time.Now is used.
@@ -39,6 +40,7 @@ func New(nowFn func() time.Time) *Store {
 		idempotency: make(map[string]string),
 		events:      make(map[string][]domain.Event),
 		checkpoints: make(map[string][]domain.Checkpoint),
+		spans:       make(map[string][]domain.Span),
 	}
 }
 
@@ -51,6 +53,14 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 	sanitizedInput, err := domain.SanitizeJSONObject(in.InputPayload)
 	if err != nil {
 		return domain.Run{}, false, fmt.Errorf("input_payload: %w", err)
+	}
+	forkMode, err := store.ValidateForkMode(in.ForkSideEffectMode)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+	sanitizedOverrides, err := domain.SanitizeJSONObject(in.ForkOverrides)
+	if err != nil {
+		return domain.Run{}, false, fmt.Errorf("fork_overrides: %w", err)
 	}
 
 	taskType := in.TaskType
@@ -83,6 +93,8 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 		LastEventSeq:           1,
 		ParentRunID:            in.ParentRunID,
 		ForkedFromCheckpointID: in.ForkedFromCheckpointID,
+		ForkSideEffectMode:     forkMode,
+		ForkOverrides:          sanitizedOverrides,
 		ModelID:                in.ModelID,
 		PromptVersion:          in.PromptVersion,
 		PricingVersion:         in.PricingVersion,
@@ -455,6 +467,168 @@ func (s *Store) ListCheckpoints(_ context.Context, runID string) ([]domain.Check
 	copy(out, ckpts)
 	sort.Slice(out, func(i, j int) bool { return out[i].CoveredEventSeq < out[j].CoveredEventSeq })
 	return out, nil
+}
+
+func (s *Store) ListRuns(_ context.Context, tenantID string, limit int) ([]domain.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if limit <= 0 {
+		limit = 50
+	}
+	out := make([]domain.Run, 0)
+	for i := len(s.runOrder) - 1; i >= 0 && len(out) < limit; i-- {
+		r := s.runs[s.runOrder[i]]
+		if tenantID != "" && r.TenantID != tenantID {
+			continue
+		}
+		out = append(out, cloneRun(r))
+	}
+	return out, nil
+}
+
+func (s *Store) GetCheckpoint(_ context.Context, runID, checkpointID string) (domain.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.runs[runID]; !ok {
+		return domain.Checkpoint{}, domain.ErrNotFound
+	}
+	for _, c := range s.checkpoints[runID] {
+		if c.ID == checkpointID {
+			return c, nil
+		}
+	}
+	return domain.Checkpoint{}, domain.ErrInvalidCheckpoint
+}
+
+func (s *Store) RecordSpan(_ context.Context, span domain.Span) error {
+	attrs, err := domain.SanitizeJSONObject(span.Attributes)
+	if err != nil {
+		return fmt.Errorf("span attributes: %w", err)
+	}
+	span.Attributes = attrs
+	span.ErrorMessage = domain.SanitizeErrorMessage(span.ErrorMessage)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.runs[span.RunID]; !ok {
+		return domain.ErrNotFound
+	}
+	if span.ID == "" {
+		span.ID = s.nextID("span")
+	}
+	if span.CreatedAt.IsZero() {
+		span.CreatedAt = s.now()
+	}
+	s.spans[span.RunID] = append(s.spans[span.RunID], span)
+	return nil
+}
+
+func (s *Store) ListSpans(_ context.Context, runID string) ([]domain.Span, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.runs[runID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	sps := s.spans[runID]
+	out := make([]domain.Span, len(sps))
+	copy(out, sps)
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out, nil
+}
+
+func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (store.ForkPreviewResult, error) {
+	ckpt, err := s.GetCheckpoint(ctx, runID, checkpointID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
+	evs, err := s.ListEvents(ctx, runID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
+	return store.BuildForkPreview(runID, ckpt, evs), nil
+}
+
+func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, error) {
+	mode, err := store.ValidateForkMode(in.ForkSideEffectMode)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	parent, err := s.GetRun(ctx, in.ParentRunID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	ckpt, err := s.GetCheckpoint(ctx, in.ParentRunID, in.CheckpointID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	mergedInput, cleanOverrides, err := store.BuildForkInputPayload(ckpt.StateSnapshot, in.InputOverrides)
+	if err != nil {
+		return domain.Run{}, err
+	}
+
+	modelID := in.ModelID
+	if modelID == "" {
+		modelID = parent.ModelID
+	}
+	promptVer := in.PromptVersion
+	if promptVer == "" {
+		promptVer = parent.PromptVersion
+	}
+	pricingVer := in.PricingVersion
+	if pricingVer == "" {
+		pricingVer = parent.PricingVersion
+	}
+
+	forked, _, err := s.CreateRun(ctx, store.CreateRunInput{
+		TenantID:               parent.TenantID,
+		ThreadID:               parent.ThreadID,
+		TraceID:                fmt.Sprintf("trace-fork-%d", s.seqGen.Add(1)),
+		TaskType:               parent.TaskType,
+		ParentRunID:            parent.ID,
+		ForkedFromCheckpointID: ckpt.ID,
+		ForkSideEffectMode:     mode,
+		ForkOverrides:          cleanOverrides,
+		ModelID:                modelID,
+		PromptVersion:          promptVer,
+		PricingVersion:         pricingVer,
+		InputPayload:           mergedInput,
+	})
+	return forked, err
+}
+
+func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
+	base, err := s.GetRun(ctx, baseRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	compare, err := s.GetRun(ctx, compareRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	baseSpans, err := s.ListSpans(ctx, baseRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+	compareSpans, err := s.ListSpans(ctx, compareRunID)
+	if err != nil {
+		return store.RunDiffResult{}, err
+	}
+
+	var sharedCkpt *domain.Checkpoint
+	if compare.ForkedFromCheckpointID != "" {
+		parentID := compare.ParentRunID
+		if parentID == "" {
+			parentID = base.ID
+		}
+		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
+			sharedCkpt = &ck
+		}
+	}
+	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
 }
 
 func hasToolEvent(evs []domain.Event, key string, evType domain.EventType) bool {

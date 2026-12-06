@@ -54,6 +54,50 @@ const (
 	ToolCapabilityOpaque     ToolCapability = "opaque"
 )
 
+// ForkSideEffectMode determines how write tools behave after a Time-Travel Fork.
+type ForkSideEffectMode string
+
+const (
+	ForkSideEffectNewOperation           ForkSideEffectMode = "new_operation"
+	ForkSideEffectContinueSameOperation  ForkSideEffectMode = "continue_same_operation"
+)
+
+// SpanKind enumerates OpenTelemetry GenAI trace span kinds.
+type SpanKind string
+
+const (
+	SpanKindRun        SpanKind = "run"
+	SpanKindStep       SpanKind = "step"
+	SpanKindLLM        SpanKind = "llm"
+	SpanKindTool       SpanKind = "tool"
+	SpanKindCheckpoint SpanKind = "checkpoint"
+)
+
+// SpanStatus enumerates span completion status.
+type SpanStatus string
+
+const (
+	SpanStatusOK    SpanStatus = "ok"
+	SpanStatusError SpanStatus = "error"
+)
+
+// Role enumerates RBAC roles enforced by the control plane API (ADR-0008).
+type Role string
+
+const (
+	RoleViewer       Role = "viewer"
+	RoleOperator     Role = "operator"
+	RoleEvalExporter Role = "eval_exporter"
+	RoleAdmin        Role = "admin"
+)
+
+// Principal identifies the authenticated caller and tenant scope.
+type Principal struct {
+	TenantID string
+	Role     Role
+	Subject  string
+}
+
 var (
 	// ErrNoRunnableWork indicates no queued or lease-expired run is available.
 	ErrNoRunnableWork = errors.New("no runnable work available")
@@ -67,6 +111,12 @@ var (
 	ErrInvalidJSON = errors.New("invalid JSON payload")
 	// ErrToolInFlight indicates the same tool operation is currently executing under the same valid lease.
 	ErrToolInFlight = errors.New("tool call already in flight under current lease")
+	// ErrForbidden indicates the caller's role is not permitted to perform the requested action.
+	ErrForbidden = errors.New("forbidden for caller role")
+	// ErrInvalidCheckpoint indicates the specified checkpoint does not exist on the target parent run.
+	ErrInvalidCheckpoint = errors.New("checkpoint does not belong to target run")
+	// ErrInvalidForkMode indicates an unsupported fork_side_effect_mode value.
+	ErrInvalidForkMode = errors.New("invalid fork_side_effect_mode")
 )
 
 // Run represents a row in the runs table.
@@ -84,6 +134,8 @@ type Run struct {
 	LastEventSeq           int64
 	ParentRunID            string
 	ForkedFromCheckpointID string
+	ForkSideEffectMode     ForkSideEffectMode
+	ForkOverrides          json.RawMessage
 	ModelID                string
 	PromptVersion          string
 	PricingVersion         string
@@ -93,6 +145,33 @@ type Run struct {
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
 	CompletedAt            *time.Time
+}
+
+// Span represents an OpenTelemetry GenAI span stored in the spans table.
+type Span struct {
+	ID             string
+	RunID          string
+	TenantID       string
+	TraceID        string
+	SpanID         string
+	ParentSpanID   string
+	Name           string
+	SpanKind       SpanKind
+	StepName       string
+	Status         SpanStatus
+	GenAISystem    string
+	ModelID        string
+	PromptVersion  string
+	PricingVersion string
+	InputTokens    int64
+	OutputTokens   int64
+	CostMicros     int64
+	ErrorMessage   string
+	Attributes     json.RawMessage
+	StartedAt      time.Time
+	EndedAt        time.Time
+	DurationMs     int64
+	CreatedAt      time.Time
 }
 
 // Event represents an immutable record in the events table.
