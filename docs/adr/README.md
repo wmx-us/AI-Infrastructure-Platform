@@ -14,3 +14,4 @@
 | [ADR-0008](0008-phase2-observability-rbac-and-time-travel-fork.md) | Phase 2 OTel GenAI 追踪、RBAC 权限边界与 Time-Travel Fork 契约 | Accepted | Phase 2 / Weeks 5–8 |
 | [ADR-0009](0009-phase3-fault-injection-gateway-and-eval-pipeline.md) | Phase 3 全量故障注入验收、LLM 网关退避与 Python 自动化评测闭环 | Accepted | Phase 3 / Weeks 9–12 |
 | [ADR-0010](0010-hardening-recovery-auth-precision-and-eval-parity.md) | 全栈加固 — 并发接管认领、可信认证与字段权限、Fork 精确边界及评测口径对齐 | Accepted | Phase 1–3 加固验收 |
+| [ADR-0011](0011-phase-1-to-3-functional-review-remediation.md) | Phase 1–3 功能复审闭环修复 — 跨代操作键、确定性故障终态、真实工单与审批闭环、三端对比一致性 | Accepted | Phase 1–3 复审闭环 |
