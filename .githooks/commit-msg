@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+
+COMMIT_MSG_FILE="$1"
+
+# Strip comment lines starting with '#'
+CLEAN_MSG="$(grep -v '^#' "$COMMIT_MSG_FILE" | sed '/^[[:space:]]*$/d')"
+HEADER="$(printf '%s\n' "$CLEAN_MSG" | head -n 1)"
+
+if [ -z "$HEADER" ]; then
+  echo "❌ Commit aborted: empty commit message." >&2
+  exit 1
+fi
+
+# 1. Validate Conventional Commit header: <type>(<scope>): <subject>
+HEADER_REGEX='^(feat|fix|docs|refactor|test|build|ci|chore)\((arch|adr|runtime|db|console|eval|deploy|repo)\): [^[:space:]].*$'
+if ! printf '%s\n' "$HEADER" | grep -Eq "$HEADER_REGEX"; then
+  echo "❌ Commit aborted: invalid header format." >&2
+  echo "   Got:      $HEADER" >&2
+  echo "   Expected: <type>(<scope>): <subject>" >&2
+  echo "   Types:    feat|fix|docs|refactor|test|build|ci|chore" >&2
+  echo "   Scopes:   arch|adr|runtime|db|console|eval|deploy|repo" >&2
+  exit 1
+fi
+
+# Check header length <= 72 chars and no trailing period
+HEADER_LEN=${#HEADER}
+if [ "$HEADER_LEN" -gt 72 ]; then
+  echo "❌ Commit aborted: header exceeds 72 characters ($HEADER_LEN chars)." >&2
+  exit 1
+fi
+
+case "$HEADER" in
+  *.|*。)
+    echo "❌ Commit aborted: header must not end with a period." >&2
+    exit 1
+    ;;
+esac
+
+# 2. Validate ADR traceability footer
+ADR_LINE="$(printf '%s\n' "$CLEAN_MSG" | grep -E '^ADR: ' | tail -n 1 || true)"
+if [ -z "$ADR_LINE" ]; then
+  echo "❌ Commit aborted: missing 'ADR:' traceability footer." >&2
+  echo "   Examples:" >&2
+  echo "     ADR: ADR-0003" >&2
+  echo "     ADR: none (bootstrap git ignore)" >&2
+  exit 1
+fi
+
+ADR_VALUE="${ADR_LINE#ADR: }"
+
+if printf '%s\n' "$ADR_VALUE" | grep -Eq '^none \([^)]+\)$'; then
+  exit 0
+fi
+
+if ! printf '%s\n' "$ADR_VALUE" | grep -Eq '^ADR-[0-9]{4}(, ADR-[0-9]{4})*$'; then
+  echo "❌ Commit aborted: invalid ADR footer value '$ADR_VALUE'." >&2
+  echo "   Expected 'ADR-XXXX[, ADR-YYYY]' or 'none (<reason>)'." >&2
+  exit 1
+fi
+
+# Verify referenced ADR files exist in docs/adr/
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+OLD_IFS="$IFS"
+IFS=','
+for raw_id in $ADR_VALUE; do
+  adr_id="$(printf '%s' "$raw_id" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  num="${adr_id#ADR-}"
+  if ! ls "$REPO_ROOT/docs/adr/${num}-"*.md >/dev/null 2>&1; then
+    echo "❌ Commit aborted: referenced $adr_id not found under docs/adr/${num}-*.md." >&2
+    IFS="$OLD_IFS"
+    exit 1
+  fi
+done
+IFS="$OLD_IFS"
+
+exit 0

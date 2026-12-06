@@ -1,0 +1,8 @@
+# 架构决策记录（ADR）索引
+
+所有架构与关键工程执行均遵循 **ADR 先行与 Git 溯源**原则。新增决策请复制 [0000-template.md](0000-template.md) 并在此索引登记。
+
+| 编号 | 标题 | 状态 | 适用阶段 |
+| :--- | :--- | :--- | :--- |
+| [ADR-0001](0001-dual-core-and-oss-assembly.md) | 采用“双核心自研 + 开源拼装”平台架构 | Accepted | 全局 |
+| [ADR-0002](0002-shared-event-log-storage.md) | 基于 PostgreSQL 的共享不可变事件日志与 Checkpoint 模型 | Accepted | 全局 |

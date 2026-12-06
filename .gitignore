@@ -1,0 +1,32 @@
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Environment & Secrets
+.env
+.env.local
+*.local
+
+# Go (runtime/)
+runtime/bin/
+runtime/tmp/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Node / React (console/)
+console/node_modules/
+console/dist/
+console/.vite/
+
+# Python (eval/)
+eval/.venv/
+eval/__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local Infrastructure Data (deploy/)
+deploy/pgdata/
+deploy/qdrant_data/
