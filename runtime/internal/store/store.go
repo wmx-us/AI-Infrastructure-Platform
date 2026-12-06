@@ -40,31 +40,36 @@ type ForkRunInput struct {
 	InputOverrides     json.RawMessage
 }
 
-// SideEffectStepPreview describes a side-effect tool call recorded after a checkpoint.
+// SideEffectStepPreview describes a side-effect tool call recorded after a checkpoint
+// or predicted to execute when forking from a pre-tool boundary on an active run.
 type SideEffectStepPreview struct {
 	Seq            int64                 `json:"seq"`
 	StepName       string                `json:"step_name"`
 	ToolName       string                `json:"tool_name"`
 	Capability     domain.ToolCapability `json:"capability"`
 	IdempotencyKey string                `json:"idempotency_key"`
+	Predicted      bool                  `json:"predicted,omitempty"`
 }
 
 // ForkPreviewResult summarizes what will happen if a run is forked from CheckpointID.
 type ForkPreviewResult struct {
-	ParentRunID                string                  `json:"parent_run_id"`
-	CheckpointID               string                  `json:"checkpoint_id"`
-	StepName                   string                  `json:"step_name"`
-	CoveredEventSeq            int64                   `json:"covered_event_seq"`
-	ReexecutedSideEffectSteps  []SideEffectStepPreview `json:"reexecuted_side_effect_steps"`
+	ParentRunID               string                  `json:"parent_run_id"`
+	ParentStatus              string                  `json:"parent_status,omitempty"`
+	CheckpointID              string                  `json:"checkpoint_id"`
+	StepName                  string                  `json:"step_name"`
+	CoveredEventSeq           int64                   `json:"covered_event_seq"`
+	ReexecutedSideEffectSteps []SideEffectStepPreview `json:"reexecuted_side_effect_steps"`
 }
 
 // SpanTotals aggregates duration, tokens, and micro-USD cost over a slice of spans.
 type SpanTotals struct {
-	DurationMs   int64 `json:"duration_ms"`
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	CostMicros   int64 `json:"cost_micros"`
-	SpanCount    int   `json:"span_count"`
+	DurationMs          int64  `json:"duration_ms"`
+	InputTokens         int64  `json:"input_tokens"`
+	OutputTokens        int64  `json:"output_tokens"`
+	CostMicros          int64  `json:"cost_micros"`
+	SpanCount           int    `json:"span_count"`
+	UnknownPricingSpans int    `json:"unknown_pricing_spans,omitempty"`
+	PricingStatus       string `json:"pricing_status,omitempty"`
 }
 
 // RunVersionMetadata records model, prompt, and pricing versions for fair comparison.
@@ -81,8 +86,10 @@ type RunVersionMetadata struct {
 type RunDiffResult struct {
 	Mode            string             `json:"mode"` // "fork_aligned" or "full_run_paired"
 	SharedCkptID    string             `json:"shared_checkpoint_id,omitempty"`
+	PricingStatus   string             `json:"pricing_status,omitempty"`
 	Base            RunVersionMetadata `json:"base"`
 	Compare         RunVersionMetadata `json:"compare"`
+	AncestorPrefix  SpanTotals         `json:"ancestor_prefix"`
 	BasePrefix      SpanTotals         `json:"base_prefix"`
 	BasePostFork    SpanTotals         `json:"base_post_fork"`
 	ComparePostFork SpanTotals         `json:"compare_post_fork"`
@@ -182,6 +189,7 @@ type RunStore interface {
 	CommitTransaction(ctx context.Context, req CommitRequest) (*CommitResult, error)
 	GetRun(ctx context.Context, runID string) (domain.Run, error)
 	ListRuns(ctx context.Context, tenantID string, limit int) ([]domain.Run, error)
+	ListRunsByTrace(ctx context.Context, tenantID, traceID string, limit int) ([]domain.Run, error)
 	ListEvents(ctx context.Context, runID string) ([]domain.Event, error)
 	ListCheckpoints(ctx context.Context, runID string) ([]domain.Checkpoint, error)
 	GetCheckpoint(ctx context.Context, runID, checkpointID string) (domain.Checkpoint, error)

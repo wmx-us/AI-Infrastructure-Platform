@@ -688,7 +688,7 @@ func (s *Store) ListCheckpoints(ctx context.Context, runID string) ([]domain.Che
 	}
 	defer rows.Close()
 
-	var out []domain.Checkpoint
+	out := make([]domain.Checkpoint, 0)
 	for rows.Next() {
 		var c domain.Checkpoint
 		if err := rows.Scan(&c.ID, &c.RunID, &c.ThreadID, &c.StepName, &c.CoveredEventSeq,
@@ -701,19 +701,25 @@ func (s *Store) ListCheckpoints(ctx context.Context, runID string) ([]domain.Che
 }
 
 func (s *Store) ListRuns(ctx context.Context, tenantID string, limit int) ([]domain.Run, error) {
+	return s.ListRunsByTrace(ctx, tenantID, "", limit)
+}
+
+func (s *Store) ListRunsByTrace(ctx context.Context, tenantID, traceID string, limit int) ([]domain.Run, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var rows *sql.Rows
 	var err error
-	if tenantID == "" {
+	switch {
+	case tenantID != "" && traceID != "":
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT `+runSelectCols+`
 			FROM runs
+			WHERE tenant_id = $1 AND trace_id = $2
 			ORDER BY created_at DESC
-			LIMIT $1
-		`, limit)
-	} else {
+			LIMIT $3
+		`, tenantID, traceID, limit)
+	case tenantID != "":
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT `+runSelectCols+`
 			FROM runs
@@ -721,13 +727,28 @@ func (s *Store) ListRuns(ctx context.Context, tenantID string, limit int) ([]dom
 			ORDER BY created_at DESC
 			LIMIT $2
 		`, tenantID, limit)
+	case traceID != "":
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT `+runSelectCols+`
+			FROM runs
+			WHERE trace_id = $1
+			ORDER BY created_at DESC
+			LIMIT $2
+		`, traceID, limit)
+	default:
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT `+runSelectCols+`
+			FROM runs
+			ORDER BY created_at DESC
+			LIMIT $1
+		`, limit)
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var out []domain.Run
+	out := make([]domain.Run, 0)
 	for rows.Next() {
 		r, scanErr := scanRun(rows)
 		if scanErr != nil {
@@ -817,6 +838,10 @@ func (s *Store) ListSpans(ctx context.Context, runID string) ([]domain.Span, err
 }
 
 func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (store.ForkPreviewResult, error) {
+	parent, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
 	ckpt, err := s.GetCheckpoint(ctx, runID, checkpointID)
 	if err != nil {
 		return store.ForkPreviewResult{}, err
@@ -825,7 +850,7 @@ func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (st
 	if err != nil {
 		return store.ForkPreviewResult{}, err
 	}
-	return store.BuildForkPreview(runID, ckpt, evs), nil
+	return store.BuildForkPreview(parent, ckpt, evs), nil
 }
 
 func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, bool, error) {
@@ -841,11 +866,27 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 	if err != nil {
 		return domain.Run{}, false, err
 	}
+	if in.IdempotencyKey != "" {
+		existing, fetchErr := scanRun(s.db.QueryRowContext(ctx, `
+			SELECT `+runSelectCols+`
+			FROM runs
+			WHERE tenant_id = $1 AND idempotency_key = $2
+		`, parent.TenantID, in.IdempotencyKey))
+		if fetchErr == nil {
+			if existing.ParentRunID != parent.ID || existing.ForkedFromCheckpointID != ckpt.ID || existing.ForkSideEffectMode != mode {
+				return domain.Run{}, false, fmt.Errorf("%w: key already used by another run or fork target", domain.ErrIdempotencyConflict)
+			}
+			return existing, false, nil
+		}
+		if !errors.Is(fetchErr, sql.ErrNoRows) {
+			return domain.Run{}, false, fetchErr
+		}
+	}
 	parentEvents, err := s.ListEvents(ctx, in.ParentRunID)
 	if err != nil {
 		return domain.Run{}, false, err
 	}
-	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt.CoveredEventSeq)
+	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt, mode)
 	if err != nil {
 		return domain.Run{}, false, err
 	}
@@ -882,38 +923,7 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 }
 
 func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
-	base, err := s.GetRun(ctx, baseRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	compare, err := s.GetRun(ctx, compareRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	baseSpans, err := s.ListSpans(ctx, baseRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	compareSpans, err := s.ListSpans(ctx, compareRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-
-	var sharedCkpt *domain.Checkpoint
-	var ancestorSpans []domain.Span
-	if compare.ForkedFromCheckpointID != "" {
-		parentID := compare.ParentRunID
-		if parentID == "" {
-			parentID = base.ID
-		}
-		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
-			sharedCkpt = &ck
-			if base.ParentRunID != "" && base.ParentRunID == compare.ParentRunID && base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID {
-				ancestorSpans, _ = s.ListSpans(ctx, base.ParentRunID)
-			}
-		}
-	}
-	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt, ancestorSpans), nil
+	return store.ComputeRunDiffFromStore(ctx, s, baseRunID, compareRunID)
 }
 
 func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
@@ -985,9 +995,14 @@ func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInp
 
 	nextStatus := domain.RunStatusQueued
 	markCompleted := false
+	var rejectedOut any
 	if in.Decision == "rejected" {
 		nextStatus = domain.RunStatusCancelled
 		markCompleted = true
+		rejectedOut = string(domain.RedactPayload(map[string]any{
+			"approval_decision": "rejected",
+			"decision":          "rejected",
+		}))
 	}
 	nextSeq := run.LastEventSeq + 1
 
@@ -1004,11 +1019,12 @@ func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInp
 		    last_event_seq = $2,
 		    lease_owner = NULL,
 		    lease_expires_at = NULL,
+		    output_payload = COALESCE($5::jsonb, output_payload),
 		    completed_at = CASE WHEN $3 THEN NOW() ELSE completed_at END,
 		    updated_at = NOW()
 		WHERE id = $4::uuid
 		RETURNING `+runSelectCols,
-		string(nextStatus), nextSeq, markCompleted, in.RunID))
+		string(nextStatus), nextSeq, markCompleted, in.RunID, rejectedOut))
 	if err != nil {
 		return domain.Run{}, false, err
 	}

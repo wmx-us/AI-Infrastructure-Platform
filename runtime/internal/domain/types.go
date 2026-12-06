@@ -120,7 +120,23 @@ var (
 	ErrInvalidForkMode = errors.New("invalid fork_side_effect_mode")
 	// ErrInvalidApprovalState indicates approval resolution was called when run is not waiting_approval.
 	ErrInvalidApprovalState = errors.New("run is not waiting for approval")
+	// ErrPermanentFailure indicates a deterministic non-retryable failure (e.g. HTTP 400 from gateway).
+	ErrPermanentFailure = errors.New("permanent non-retryable failure")
+	// ErrIdempotencyConflict indicates an idempotency key collided with a different run or fork target.
+	ErrIdempotencyConflict = errors.New("idempotency key conflict")
+	// ErrInvalidTaskType indicates an unregistered or unsupported task_type.
+	ErrInvalidTaskType = errors.New("unsupported task_type")
 )
+
+// IsSupportedTaskType reports whether taskType is handled by registered runtime workers.
+func IsSupportedTaskType(taskType string) bool {
+	switch taskType {
+	case "demo_echo", "ticket_agent":
+		return true
+	default:
+		return false
+	}
+}
 
 // Run represents a row in the runs table.
 type Run struct {

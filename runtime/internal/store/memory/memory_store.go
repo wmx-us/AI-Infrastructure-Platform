@@ -523,7 +523,11 @@ func (s *Store) ListCheckpoints(_ context.Context, runID string) ([]domain.Check
 	return out, nil
 }
 
-func (s *Store) ListRuns(_ context.Context, tenantID string, limit int) ([]domain.Run, error) {
+func (s *Store) ListRuns(ctx context.Context, tenantID string, limit int) ([]domain.Run, error) {
+	return s.ListRunsByTrace(ctx, tenantID, "", limit)
+}
+
+func (s *Store) ListRunsByTrace(_ context.Context, tenantID, traceID string, limit int) ([]domain.Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -534,6 +538,9 @@ func (s *Store) ListRuns(_ context.Context, tenantID string, limit int) ([]domai
 	for i := len(s.runOrder) - 1; i >= 0 && len(out) < limit; i-- {
 		r := s.runs[s.runOrder[i]]
 		if tenantID != "" && r.TenantID != tenantID {
+			continue
+		}
+		if traceID != "" && r.TraceID != traceID {
 			continue
 		}
 		out = append(out, cloneRun(r))
@@ -595,6 +602,10 @@ func (s *Store) ListSpans(_ context.Context, runID string) ([]domain.Span, error
 }
 
 func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (store.ForkPreviewResult, error) {
+	parent, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return store.ForkPreviewResult{}, err
+	}
 	ckpt, err := s.GetCheckpoint(ctx, runID, checkpointID)
 	if err != nil {
 		return store.ForkPreviewResult{}, err
@@ -603,7 +614,7 @@ func (s *Store) ForkPreview(ctx context.Context, runID, checkpointID string) (st
 	if err != nil {
 		return store.ForkPreviewResult{}, err
 	}
-	return store.BuildForkPreview(runID, ckpt, evs), nil
+	return store.BuildForkPreview(parent, ckpt, evs), nil
 }
 
 func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run, bool, error) {
@@ -619,11 +630,26 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 	if err != nil {
 		return domain.Run{}, false, err
 	}
+	if in.IdempotencyKey != "" {
+		s.mu.Lock()
+		existingID, exists := s.idempotency[parent.TenantID+"\x00"+in.IdempotencyKey]
+		var existing domain.Run
+		if exists {
+			existing = cloneRun(s.runs[existingID])
+		}
+		s.mu.Unlock()
+		if exists {
+			if existing.ParentRunID != parent.ID || existing.ForkedFromCheckpointID != ckpt.ID || existing.ForkSideEffectMode != mode {
+				return domain.Run{}, false, fmt.Errorf("%w: key already used by another run or fork target", domain.ErrIdempotencyConflict)
+			}
+			return existing, false, nil
+		}
+	}
 	parentEvents, err := s.ListEvents(ctx, in.ParentRunID)
 	if err != nil {
 		return domain.Run{}, false, err
 	}
-	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt.CoveredEventSeq)
+	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt, mode)
 	if err != nil {
 		return domain.Run{}, false, err
 	}
@@ -660,38 +686,7 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 }
 
 func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (store.RunDiffResult, error) {
-	base, err := s.GetRun(ctx, baseRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	compare, err := s.GetRun(ctx, compareRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	baseSpans, err := s.ListSpans(ctx, baseRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-	compareSpans, err := s.ListSpans(ctx, compareRunID)
-	if err != nil {
-		return store.RunDiffResult{}, err
-	}
-
-	var sharedCkpt *domain.Checkpoint
-	var ancestorSpans []domain.Span
-	if compare.ForkedFromCheckpointID != "" {
-		parentID := compare.ParentRunID
-		if parentID == "" {
-			parentID = base.ID
-		}
-		if ck, ckErr := s.GetCheckpoint(ctx, parentID, compare.ForkedFromCheckpointID); ckErr == nil {
-			sharedCkpt = &ck
-			if base.ParentRunID != "" && base.ParentRunID == compare.ParentRunID && base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID {
-				ancestorSpans, _ = s.ListSpans(ctx, base.ParentRunID)
-			}
-		}
-	}
-	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt, ancestorSpans), nil
+	return store.ComputeRunDiffFromStore(ctx, s, baseRunID, compareRunID)
 }
 
 func (s *Store) ResolveApproval(_ context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
@@ -742,6 +737,10 @@ func (s *Store) ResolveApproval(_ context.Context, in store.ResolveApprovalInput
 		nextStatus = domain.RunStatusCancelled
 		t := now
 		run.CompletedAt = &t
+		run.OutputPayload = domain.RedactPayload(map[string]any{
+			"approval_decision": "rejected",
+			"decision":          "rejected",
+		})
 	}
 	run.Status = nextStatus
 	run.LastEventSeq = nextSeq

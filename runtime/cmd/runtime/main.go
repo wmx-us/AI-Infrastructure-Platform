@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,7 +15,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -112,13 +115,17 @@ func runEnqueue(ctx context.Context, db *sql.DB, args []string) {
 	tenant := fs.String("tenant", "default-tenant", "tenant ID")
 	thread := fs.String("thread", "default-thread", "thread ID")
 	trace := fs.String("trace", fmt.Sprintf("trace-%d", time.Now().UnixNano()), "trace ID")
-	taskType := fs.String("task-type", "default", "task type for worker routing (demo_echo | ticket_agent)")
+	taskType := fs.String("task-type", "demo_echo", "task type for worker routing (demo_echo | ticket_agent)")
 	modelID := fs.String("model", "gpt-4.1-mini", "model ID")
 	promptVer := fs.String("prompt-version", "v1", "prompt version")
 	pricingVer := fs.String("pricing-version", "2026-12", "pricing version")
 	idem := fs.String("idempotency-key", "", "optional run idempotency key")
 	input := fs.String("input", `{"task":"demo"}`, "JSON input payload")
 	_ = fs.Parse(args)
+
+	if !domain.IsSupportedTaskType(*taskType) {
+		log.Fatalf("unsupported --task-type %q (expected demo_echo or ticket_agent)", *taskType)
+	}
 
 	st := postgres.New(db)
 	run, created, err := st.CreateRun(ctx, store.CreateRunInput{
@@ -186,12 +193,24 @@ func newRuntimePool(
 			PricingVersion: acq.Run.PricingVersion,
 		})
 
+		existingEvents := acq.Events
+		if len(existingEvents) == 0 {
+			existingEvents, _ = s.ListEvents(execCtx, acq.Run.ID)
+		}
+
 		sourceStep := acq.Run.ForkSourceStepName
+		if sourceStep == "" && acq.Run.ForkedFromCheckpointID != "" && acq.Run.ParentRunID != "" {
+			if ck, ckErr := s.GetCheckpoint(execCtx, acq.Run.ParentRunID, acq.Run.ForkedFromCheckpointID); ckErr == nil {
+				sourceStep = ck.StepName
+			}
+		}
+
 		shouldRunPlan := acq.Run.ForkedFromCheckpointID == "" || sourceStep == "" || sourceStep == "plan_step"
 		shouldRunTool := shouldRunPlan || sourceStep == "tool_step"
 
-		if shouldRunPlan {
-			// Save pre-step checkpoint strictly BEFORE executing plan_step.
+		planDone, planRespContent := findCompletedLLMStep(existingEvents, "plan_step")
+		if shouldRunPlan && !planDone {
+			// Save pre-step checkpoint strictly BEFORE plan_step events.
 			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
 				RunID:        acq.Run.ID,
 				WorkerID:     workerID,
@@ -205,15 +224,49 @@ func newRuntimePool(
 				return err
 			}
 
-			if err := runPlanStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq); err != nil {
+			resp, err := runPlanStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq)
+			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 				return err
 			}
+			planRespContent = resp.Content
 		}
 
-		var receipt map[string]any
-		if shouldRunTool {
-			// Save pre-step checkpoint strictly BEFORE executing tool_step.
+		// Approval gate for high-risk ticket_agent operations (before executing side-effect tool_step).
+		approvalDecision := extractApprovalDecision(existingEvents)
+		if acq.Run.TaskType == "ticket_agent" && shouldRequireApproval(acq.Run.InputPayload) && approvalDecision == "" {
+			waiting := domain.RunStatusWaitingApproval
+			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
+				RunID:        acq.Run.ID,
+				WorkerID:     workerID,
+				FencingToken: acq.FencingToken,
+				NextStatus:   &waiting,
+				Checkpoint: &store.NewCheckpoint{
+					StepName:      "tool_step",
+					StateSnapshot: acq.Run.InputPayload,
+				},
+				Events: []store.NewEvent{
+					{
+						EventType: domain.EventApprovalRequested,
+						StepName:  "approval_gate",
+						Payload: domain.RedactPayload(map[string]any{
+							"approver_role": "admin",
+							"reason":        "ticket_agent policy requires admin approval",
+						}),
+					},
+				},
+			}); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+			_, _ = rootSpan.Finish(execCtx, 0, 0, 0, nil, map[string]any{"waiting_approval": true})
+			return nil
+		}
+
+		receipt := findCompletedToolReceipt(existingEvents, "tool_step")
+		toolIdemKey := store.ResolveEffectiveToolKey(execCtx, s, acq.Run, "tool_step")
+		if shouldRunTool && receipt == nil {
+			// Save pre-step checkpoint in its own transaction strictly BEFORE step_started.
 			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
 				RunID:        acq.Run.ID,
 				WorkerID:     workerID,
@@ -222,6 +275,14 @@ func newRuntimePool(
 					StepName:      "tool_step",
 					StateSnapshot: acq.Run.InputPayload,
 				},
+			}); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
+				RunID:        acq.Run.ID,
+				WorkerID:     workerID,
+				FencingToken: acq.FencingToken,
 				Events: []store.NewEvent{
 					{EventType: domain.EventStepStarted, StepName: "tool_step", Payload: domain.RedactPayload(map[string]any{"step": "tool_step", "attempt": 1})},
 				},
@@ -230,14 +291,8 @@ func newRuntimePool(
 				return err
 			}
 
-			toolIdemKey := store.ResolveToolIdempotencyKey(acq.Run, "tool_step")
-			toolSpan := rec.Start(telemetry.SpanInput{
-				RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-				ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
-				StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
-			})
-			var err error
-			receipt, err = exec.ExecuteOrRecover(execCtx, recovery.ToolRequest{
+			toolStart := time.Now().UTC()
+			execRes, err := exec.ExecuteOrRecoverDetailed(execCtx, recovery.ToolRequest{
 				RunID:          acq.Run.ID,
 				WorkerID:       workerID,
 				FencingToken:   acq.FencingToken,
@@ -247,26 +302,44 @@ func newRuntimePool(
 				IdempotencyKey: toolIdemKey,
 				Args:           map[string]any{"worker": workerID, "fork_mode": string(acq.Run.ForkSideEffectMode)},
 			}, driver)
-			_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, nil)
+			if err != nil || !execRes.ReusedReceipt {
+				toolSpan := rec.Start(telemetry.SpanInput{
+					RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+					ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
+					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+				})
+				dur := time.Since(toolStart).Milliseconds()
+				if dur <= 0 {
+					dur = 1
+				}
+				_ = dur
+				_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, map[string]any{"cost_status": "priced"})
+			}
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 				return err
 			}
+			receipt = execRes.Receipt
 		}
 
-		if err := runSynthesizeStep(execCtx, rec, gw, rootSpan.SpanID(), workerID, acq); err != nil {
-			_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
-			return err
+		synthDone, synthContent := findCompletedLLMStep(existingEvents, "synthesize_step")
+		if !synthDone {
+			synthResp, err := runSynthesizeStep(execCtx, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
+			if err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+			synthContent = synthResp.Content
 		}
 
 		done := domain.RunStatusCompleted
-		outBytes, _ := json.Marshal(receipt)
+		finalOut := buildFinalRunOutput(acq.Run, toolIdemKey, receipt, planRespContent, synthContent, approvalDecision)
 		_, commitErr := s.CommitTransaction(execCtx, store.CommitRequest{
 			RunID:         acq.Run.ID,
 			WorkerID:      workerID,
 			FencingToken:  acq.FencingToken,
 			NextStatus:    &done,
-			OutputPayload: outBytes,
+			OutputPayload: finalOut,
 			Events: []store.NewEvent{
 				{
 					EventType: domain.EventRunCompleted,
@@ -294,16 +367,18 @@ func runPlanStep(
 	gw *llm.GatewayClient,
 	parentSpanID, workerID string,
 	acq *store.LeaseAcquisition,
-) error {
+) (llm.ChatResponse, error) {
 	if acq.Run.TaskType == "ticket_agent" && gw != nil {
-		_, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+		return gw.ChatCompletions(ctx, llm.ChatRequest{
 			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
 			WorkerID: workerID, FencingToken: acq.FencingToken, StepName: "plan_step",
 			ParentSpanID: parentSpanID, ModelID: acq.Run.ModelID,
 			PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
-			Messages: []llm.ChatMessage{{Role: "user", Content: string(acq.Run.InputPayload)}},
+			Messages: []llm.ChatMessage{
+				{Role: "system", Content: fmt.Sprintf("plan ticket triage prompt_version=%s", acq.Run.PromptVersion)},
+				{Role: "user", Content: string(acq.Run.InputPayload)},
+			},
 		})
-		return err
 	}
 
 	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
@@ -314,7 +389,7 @@ func runPlanStep(
 			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25})},
 		},
 	}); err != nil {
-		return err
+		return llm.ChatResponse{}, err
 	}
 	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 320, 110)
 	costStatus := "unknown_pricing"
@@ -327,8 +402,11 @@ func runPlanStep(
 		StepName: "plan_step", GenAISystem: "demo_sim",
 		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 	})
-	_, err := llmSpan.Finish(ctx, 320, 110, costMicros, nil, map[string]any{"cost_status": costStatus})
-	return err
+	_, err := llmSpan.Finish(ctx, 320, 110, costMicros, nil, map[string]any{
+		"cost_status":    costStatus,
+		"execution_mode": "simulated",
+	})
+	return llm.ChatResponse{Content: `{"plan":"completed"}`}, err
 }
 
 func runSynthesizeStep(
@@ -337,16 +415,21 @@ func runSynthesizeStep(
 	gw *llm.GatewayClient,
 	parentSpanID, workerID string,
 	acq *store.LeaseAcquisition,
-) error {
+	planContent string,
+	receipt map[string]any,
+) (llm.ChatResponse, error) {
 	if acq.Run.TaskType == "ticket_agent" && gw != nil {
-		_, err := gw.ChatCompletions(ctx, llm.ChatRequest{
+		receiptJSON, _ := json.Marshal(receipt)
+		return gw.ChatCompletions(ctx, llm.ChatRequest{
 			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
 			WorkerID: workerID, FencingToken: acq.FencingToken, StepName: "synthesize_step",
 			ParentSpanID: parentSpanID, ModelID: acq.Run.ModelID,
 			PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
-			Messages: []llm.ChatMessage{{Role: "user", Content: "summarize result"}},
+			Messages: []llm.ChatMessage{
+				{Role: "system", Content: fmt.Sprintf("synthesize final ticket receipt JSON prompt_version=%s", acq.Run.PromptVersion)},
+				{Role: "user", Content: fmt.Sprintf("input=%s\nplan=%s\ntool_receipt=%s", string(acq.Run.InputPayload), planContent, string(receiptJSON))},
+			},
 		})
-		return err
 	}
 	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 180, 90)
 	costStatus := "unknown_pricing"
@@ -359,8 +442,11 @@ func runSynthesizeStep(
 		StepName: "synthesize_step", GenAISystem: "demo_sim",
 		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 	})
-	_, err := synthSpan.Finish(ctx, 180, 90, costMicros, nil, map[string]any{"cost_status": costStatus})
-	return err
+	_, err := synthSpan.Finish(ctx, 180, 90, costMicros, nil, map[string]any{
+		"cost_status":    costStatus,
+		"execution_mode": "simulated",
+	})
+	return llm.ChatResponse{Content: "completed"}, err
 }
 
 func runWorker(ctx context.Context, db *sql.DB, args []string) {
@@ -406,12 +492,19 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	gatewayURL := fs.String("gateway-url", os.Getenv("LLM_GATEWAY_URL"), "optional OpenAI-compatible gateway URL")
 	_ = fs.Parse(args)
 
-	authMode := auth.AuthMode(*authModeRaw)
+	authMode, err := auth.ParseAuthMode(*authModeRaw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	authCfg := auth.Config{
+		Mode:       authMode,
+		HMACSecret: []byte(*hmacSecret),
+	}
+	if err := auth.ValidateConfig(authCfg); err != nil {
+		log.Fatal(err)
+	}
 	if authMode == auth.AuthModeDevHeaders && !isLoopbackAddr(*addr) && !*allowInsecure {
 		log.Fatalf("refusing dev_headers auth on non-loopback address %q without --allow-insecure-dev-headers (use --auth-mode hmac_bearer)", *addr)
-	}
-	if authMode == auth.AuthModeHMACBearer && *hmacSecret == "" {
-		log.Fatal("hmac_bearer mode requires --hmac-secret or AUTH_HMAC_SECRET")
 	}
 
 	taskTypes, err := parseAndValidateTaskTypes(*taskTypesRaw)
@@ -420,36 +513,40 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	}
 
 	st := postgres.New(db)
-	srv := api.NewServerWithAuth(st, auth.Config{
-		Mode:       authMode,
-		HMACSecret: []byte(*hmacSecret),
-	})
+	srv := api.NewServerWithAuth(st, authCfg)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	var workerWG sync.WaitGroup
 	if *withDemoWorker {
 		pool := newRuntimePool(st, "srv-worker", 2, 15*time.Second, taskTypes, *gatewayURL)
+		workerWG.Add(1)
 		go func() {
+			defer workerWG.Done()
 			if err := pool.Run(ctx); err != nil {
 				log.Printf("embedded worker exited: %v", err)
 			}
 		}()
 	}
 
+	shutDone := make(chan struct{})
 	go func() {
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		close(shutDone)
 	}()
 
 	log.Printf("control plane listening on %s (auth_mode=%s)", *addr, authMode)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server error: %v", err)
 	}
+	<-shutDone
+	workerWG.Wait()
 }
 
 func runInspect(ctx context.Context, db *sql.DB, args []string) {
@@ -531,4 +628,123 @@ func (d *cliEchoDriver) Execute(_ context.Context, req recovery.ToolRequest) rec
 
 func (d *cliEchoDriver) Lookup(_ context.Context, _ recovery.ToolRequest) recovery.LookupOutcome {
 	return recovery.LookupOutcome{Status: recovery.LookupStatusConfirmedAbsent}
+}
+
+func findCompletedLLMStep(events []domain.Event, stepName string) (bool, string) {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].EventType == domain.EventLLMCallCompleted && events[i].StepName == stepName {
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+func findCompletedToolReceipt(events []domain.Event, stepName string) map[string]any {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].EventType == domain.EventToolCallCompleted && events[i].StepName == stepName {
+			if rec := domain.ExtractReceipt(events[i].Payload); rec != nil {
+				return rec
+			}
+		}
+	}
+	return nil
+}
+
+func extractApprovalDecision(events []domain.Event) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].EventType != domain.EventApprovalResolved {
+			continue
+		}
+		var meta struct {
+			Decision string `json:"decision"`
+		}
+		if err := json.Unmarshal(events[i].Payload, &meta); err == nil && meta.Decision != "" {
+			return meta.Decision
+		}
+	}
+	return ""
+}
+
+func decodeObjectUseNumber(raw json.RawMessage) map[string]any {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func shouldRequireApproval(inputPayload json.RawMessage) bool {
+	obj := decodeObjectUseNumber(inputPayload)
+	if obj == nil {
+		return false
+	}
+	if req, ok := obj["requires_approval"].(bool); ok && req {
+		return true
+	}
+	if num, ok := obj["cost_usd"].(json.Number); ok {
+		if v, err := strconv.ParseFloat(num.String(), 64); err == nil && v >= 500 {
+			return true
+		}
+	}
+	if action, ok := obj["action"].(string); ok && strings.Contains(strings.ToLower(action), "high_risk") {
+		return true
+	}
+	return false
+}
+
+func buildFinalRunOutput(
+	run domain.Run,
+	toolKey string,
+	receipt map[string]any,
+	planContent string,
+	synthContent string,
+	approvalDecision string,
+) json.RawMessage {
+	out := make(map[string]any)
+	for k, v := range receipt {
+		out[k] = v
+	}
+	if inputObj := decodeObjectUseNumber(run.InputPayload); inputObj != nil {
+		if orderID, ok := inputObj["order_id"]; ok {
+			out["order_id"] = orderID
+		}
+	}
+	for _, content := range []string{planContent, synthContent} {
+		trimmed := strings.TrimSpace(content)
+		if strings.HasPrefix(trimmed, "{") {
+			if parsed := decodeObjectUseNumber(json.RawMessage(trimmed)); parsed != nil {
+				for k, v := range parsed {
+					out[k] = v
+				}
+			}
+		}
+	}
+	if synthContent != "" {
+		if _, exists := out["content"]; !exists {
+			out["content"] = synthContent
+		}
+		if _, exists := out["summary"]; !exists {
+			out["summary"] = synthContent
+		}
+	} else if _, exists := out["summary"]; !exists {
+		out["summary"] = "completed"
+	}
+	if run.TaskType == "ticket_agent" {
+		if tid, _ := out["ticket_id"].(string); tid == "" && toolKey != "" {
+			short := toolKey
+			if len(short) > 12 {
+				short = short[:12]
+			}
+			out["ticket_id"] = "TKT-" + short
+		}
+	}
+	if approvalDecision != "" {
+		out["approval_decision"] = approvalDecision
+	}
+	return domain.RedactPayload(out)
 }

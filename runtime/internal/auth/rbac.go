@@ -100,6 +100,31 @@ func SignBearerToken(p domain.Principal, secret []byte, ttl time.Duration, now t
 	return payloadB64 + "." + sigB64, nil
 }
 
+// ParseAuthMode parses and validates an explicit authentication mode string.
+// Empty or unrecognized values are rejected loudly.
+func ParseAuthMode(raw string) (AuthMode, error) {
+	switch AuthMode(strings.TrimSpace(raw)) {
+	case AuthModeDevHeaders:
+		return AuthModeDevHeaders, nil
+	case AuthModeHMACBearer:
+		return AuthModeHMACBearer, nil
+	default:
+		return "", fmt.Errorf("invalid auth mode %q: expected %q or %q", raw, AuthModeDevHeaders, AuthModeHMACBearer)
+	}
+}
+
+// ValidateConfig verifies that authentication config has a valid mode and required credentials.
+func ValidateConfig(cfg Config) error {
+	mode, err := ParseAuthMode(string(cfg.Mode))
+	if err != nil {
+		return err
+	}
+	if mode == AuthModeHMACBearer && len(cfg.HMACSecret) == 0 {
+		return fmt.Errorf("hmac_bearer mode requires non-empty HMAC secret")
+	}
+	return nil
+}
+
 // ParsePrincipal extracts caller identity using dev_headers mode (for unit tests/local dev).
 func ParsePrincipal(r *http.Request) (domain.Principal, error) {
 	return ParsePrincipalWithConfig(r, Config{Mode: AuthModeDevHeaders})
@@ -107,17 +132,13 @@ func ParsePrincipal(r *http.Request) (domain.Principal, error) {
 
 // ParsePrincipalWithConfig authenticates the caller according to cfg.Mode.
 func ParsePrincipalWithConfig(r *http.Request, cfg Config) (domain.Principal, error) {
-	mode := cfg.Mode
-	if mode == "" {
-		mode = AuthModeDevHeaders
-	}
-	switch mode {
+	switch cfg.Mode {
 	case AuthModeDevHeaders:
 		return parseDevHeaders(r)
 	case AuthModeHMACBearer:
 		return parseHMACBearer(r, cfg.HMACSecret, cfg.Now)
 	default:
-		return domain.Principal{}, fmt.Errorf("unsupported auth mode %q", mode)
+		return domain.Principal{}, fmt.Errorf("unsupported auth mode %q", cfg.Mode)
 	}
 }
 
@@ -226,4 +247,39 @@ func ProjectRunForRole(run domain.Run, p domain.Principal) domain.Run {
 	run.OutputPayload = nil
 	run.ForkOverrides = nil
 	return run
+}
+
+// ProjectRunForEvalExport strips snapshot-derived input_payload and fork_overrides when
+// the caller lacks ActionViewCheckpoints, while keeping sanitized output_payload for grading (ADR-0011).
+func ProjectRunForEvalExport(run domain.Run, p domain.Principal) domain.Run {
+	if Authorize(p, ActionViewCheckpoints, run.TenantID) == nil {
+		return run
+	}
+	run.InputPayload = nil
+	run.ForkOverrides = nil
+	return run
+}
+
+// ProjectEventsForEvalExport scrubs snapshot-derived args from tool_call_started events
+// when exporting to roles without checkpoint-view permissions.
+func ProjectEventsForEvalExport(events []domain.Event, p domain.Principal, tenantID string) []domain.Event {
+	if Authorize(p, ActionViewCheckpoints, tenantID) == nil {
+		return events
+	}
+	out := make([]domain.Event, len(events))
+	for i, ev := range events {
+		out[i] = ev
+		if ev.EventType == domain.EventToolCallStarted && len(ev.Payload) > 0 {
+			var obj map[string]any
+			if err := json.Unmarshal(ev.Payload, &obj); err == nil {
+				if _, hasArgs := obj["args"]; hasArgs {
+					obj["args"] = "[REDACTED_FOR_EXPORT]"
+					if b, mErr := json.Marshal(obj); mErr == nil {
+						out[i].Payload = b
+					}
+				}
+			}
+		}
+	}
+	return out
 }

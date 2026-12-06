@@ -666,8 +666,8 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 5 {
-		t.Fatalf("expected 5 incremental migrations (0002..0006) after baseline adoption, got %v", applied)
+	if len(applied) != 6 {
+		t.Fatalf("expected 6 incremental migrations (0002..0007) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -970,5 +970,93 @@ func TestPostgresIntegration_ApprovalSuspensionIdempotentAndEvalReports(t *testi
 	reports, err := st.ListEvalReports(ctx, "pg-t3", 10)
 	if err != nil || len(reports) != 1 || reports[0].CaseCount != 35 {
 		t.Fatalf("list eval reports failed: err=%v reports=%+v", err, reports)
+	}
+}
+
+func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeoverData(t *testing.T) {
+	// 1. Apply through 0005 only, create parent + active continue_same_operation Fork (fork_source_step_name NULL, no _inherited_tool_keys),
+	//    save a tool_call_completed under parent key while child is still running, then upgrade 0006 + 0007.
+	db, _, _ := openIsolatedTestDB(t, true, "0005")
+	migrationsDir := "../../../migrations"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var parentID, ckptID, childID string
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, fencing_token, last_event_seq, input_payload)
+		VALUES ('pg-up', 'th1', 'tr-p', 'demo_echo', 'running', 1, 2, '{"order_id":1}'::jsonb)
+		RETURNING id::text
+	`).Scan(&parentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot)
+		VALUES ($1::uuid, 'th1', 'tool_step', 2, '{"order_id":1}'::jsonb)
+		RETURNING id::text
+	`, parentID).Scan(&ckptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, fencing_token, last_event_seq,
+		                  parent_run_id, forked_from_checkpoint_id, fork_side_effect_mode, fork_overrides, input_payload)
+		VALUES ('pg-up', 'th1', 'tr-c', 'demo_echo', 'queued', 0, 2,
+		        $1::uuid, $2::uuid, 'continue_same_operation', '{}'::jsonb, '{"order_id":1}'::jsonb)
+		RETURNING id::text
+	`, parentID, ckptID).Scan(&childID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade to 0006 + 0007 and verify 0007 backfilled fork_source_step_name & _inherited_tool_keys!
+	applied, err := migrate.Up(ctx, db, migrationsDir, "")
+	if err != nil {
+		t.Fatalf("upgrade 0005 -> latest failed: %v", err)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("expected 0006 and 0007 applied, got %v", applied)
+	}
+	st := postgres.New(db)
+	upgradedChild, err := st.GetRun(ctx, childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upgradedChild.ForkSourceStepName != "tool_step" {
+		t.Fatalf("expected backfilled fork_source_step_name=tool_step, got %q", upgradedChild.ForkSourceStepName)
+	}
+	if key := store.ResolveEffectiveToolKey(ctx, st, upgradedChild, "tool_step"); key != parentID+":tool_step" {
+		t.Fatalf("expected upgraded legacy fork to resolve parent key %q, got %q", parentID+":tool_step", key)
+	}
+
+	// 2. Insert a tool_takeover_claimed event and verify downgrading 0006 succeeds without SQLSTATE 23514 AND preserves the row!
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, payload)
+		VALUES ($1::uuid, 3, 'tool_takeover_claimed', 'tool_step', 2, 'op-takeover-1', '{"strategy":"idempotent"}'::jsonb)
+	`, parentID); err != nil {
+		t.Fatalf("insert tool_takeover_claimed failed: %v", err)
+	}
+	// Downgrade 0007 -> 0006 specifically while keeping data tables, verifying takeover event row is preserved (no SQLSTATE 23514).
+	for _, f := range []string{"0007_backfill_fork_lineage_and_trace_index.down.sql", "0006_takeover_claim_and_fork_idem.down.sql"} {
+		sqlBytes, err := os.ReadFile(filepath.Join(migrationsDir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, string(sqlBytes)); err != nil {
+			t.Fatalf("downgrade %s with existing takeover row failed: %v", f, err)
+		}
+	}
+	var downgradedType string
+	if err := db.QueryRowContext(ctx, `SELECT event_type FROM events WHERE run_id = $1::uuid AND seq = 3`, parentID).Scan(&downgradedType); err != nil || downgradedType != "tool_call_reconciling" {
+		t.Fatalf("expected preserved takeover event as tool_call_reconciling after 0006 down, got %q err=%v", downgradedType, err)
+	}
+	// Re-apply 0006 up and verify tool_takeover_claimed is restored seamlessly.
+	up0006, err := os.ReadFile(filepath.Join(migrationsDir, "0006_takeover_claim_and_fork_idem.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, string(up0006)); err != nil {
+		t.Fatalf("re-apply 0006 up failed: %v", err)
+	}
+	var restoredType string
+	if err := db.QueryRowContext(ctx, `SELECT event_type FROM events WHERE run_id = $1::uuid AND seq = 3`, parentID).Scan(&restoredType); err != nil || restoredType != "tool_takeover_claimed" {
+		t.Fatalf("expected restored tool_takeover_claimed after 0006 re-up, got %q err=%v", restoredType, err)
 	}
 }

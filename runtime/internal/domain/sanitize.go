@@ -148,7 +148,7 @@ func SanitizeErrorMessage(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	out := bearerPattern.ReplaceAllString(msg, "Bearer [REDACTED]")
+	out := bearerPattern.ReplaceAllString(msg, "[REDACTED_BEARER]")
 	out = skPattern.ReplaceAllString(out, "[REDACTED_KEY]")
 	out = kvSecretPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	return out

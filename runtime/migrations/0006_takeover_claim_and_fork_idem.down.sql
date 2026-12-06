@@ -3,6 +3,16 @@
 
 DROP INDEX IF EXISTS uq_events_run_takeover_claim;
 
+UPDATE events
+SET event_type = 'tool_call_reconciling',
+    payload = jsonb_set(
+        COALESCE(payload, '{}'::jsonb),
+        '{_downgraded_event_type}',
+        '"tool_takeover_claimed"'::jsonb,
+        true
+    )
+WHERE event_type = 'tool_takeover_claimed';
+
 ALTER TABLE IF EXISTS events
     DROP CONSTRAINT IF EXISTS events_event_type_check;
 

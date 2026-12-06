@@ -22,6 +22,7 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store/memory"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/telemetry"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/worker"
 )
 
 func TestHardening_ConcurrentTakeoverSingleRecoveryClaim(t *testing.T) {
@@ -503,5 +504,200 @@ func TestHardening_EvalReportPreservesNumericTokensAndGatewayPricing(t *testing.
 	spans, _ := st.ListSpans(ctx, run.ID)
 	if !strings.Contains(string(spans[0].Attributes), `"cost_status":"priced"`) || !strings.Contains(string(spans[1].Attributes), `"cost_status":"unknown_pricing"`) {
 		t.Fatalf("span cost_status attributes missing: s0=%s s1=%s", spans[0].Attributes, spans[1].Attributes)
+	}
+}
+
+func TestHardening2_PreIntentForkKeys_GenMixIsolation_AndPreviewPrediction(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+
+	// Gen 1 pauses with tool_step pre-step checkpoint BEFORE writing tool_call_started.
+	gen1, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th1", TraceID: "tr1", TaskType: "demo_echo",
+	})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second, "demo_echo")
+	resCkpt, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: gen1.ID, WorkerID: "w1", FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"x":1}`)},
+	})
+
+	// Preview on active parent before tool_call_started MUST report predicted tool_step side effect.
+	preview, err := st.ForkPreview(ctx, gen1.ID, resCkpt.Checkpoint.ID)
+	if err != nil || len(preview.ReexecutedSideEffectSteps) != 1 || !preview.ReexecutedSideEffectSteps[0].Predicted {
+		t.Fatalf("expected predicted tool_step preview on active parent, got %+v err=%v", preview, err)
+	}
+
+	// Fork from pre-intent boundary with continue_same_operation MUST inherit gen1's key!
+	forkContinue, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: gen1.ID, CheckpointID: resCkpt.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ResolveEffectiveToolKey(ctx, st, forkContinue, "tool_step"); got != gen1.ID+":tool_step" {
+		t.Fatalf("expected pre-intent continue_same_operation key %q, got %q", gen1.ID+":tool_step", got)
+	}
+
+	// Gen 1 -> Gen 2 (new_operation) -> Gen 3 (continue_same_operation before Gen 2 writes tool_call_started):
+	// Gen 3 MUST inherit Gen 2's key (<gen2.ID>:tool_step), NOT Gen 1's key!
+	gen2, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: gen1.ID, CheckpointID: resCkpt.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq2, _ := st.AcquireOrTakeoverLease(ctx, "w2", 30*time.Second, "demo_echo")
+	if acq2.Run.ID != gen2.ID {
+		// Drain if forkContinue was queued earlier in FIFO
+		for acq2.Run.ID != gen2.ID {
+			acq2, _ = st.AcquireOrTakeoverLease(ctx, "w2", 30*time.Second, "demo_echo")
+		}
+	}
+	ckpt2, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: gen2.ID, WorkerID: "w2", FencingToken: acq2.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"x":2}`)},
+	})
+	gen3, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: gen2.ID, CheckpointID: ckpt2.Checkpoint.ID,
+		ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.ResolveEffectiveToolKey(ctx, st, gen3, "tool_step"); got != gen2.ID+":tool_step" {
+		t.Fatalf("gen3 should inherit gen2 key %q (not gen1), got %q", gen2.ID+":tool_step", got)
+	}
+}
+
+func TestHardening2_GrandchildAncestorDiff_ConflictAndAuthValidation(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	clk := newFakeClock()
+	rec := telemetry.NewRecorder(st, clk.Now)
+
+	// Root A: plan_step (430 tok, 304 micros) -> ckpt_tool -> tool_step (50 micros) + synth (270 tok, 216 micros).
+	rootA, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th", TraceID: "tr-root", TaskType: "demo_echo", IdempotencyKey: "root-idem-1",
+	})
+	acqA, _ := st.AcquireOrTakeoverLease(ctx, "w1", 30*time.Second, "demo_echo")
+	spPlan := rec.Start(telemetry.SpanInput{RunID: rootA.ID, TenantID: "t1", TraceID: "tr-root", Kind: domain.SpanKindLLM, StepName: "plan_step"})
+	clk.Advance(10 * time.Millisecond)
+	_, _ = spPlan.Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	ckptATool, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w1", FencingToken: acqA.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+
+	// Child B forked from rootA at tool_step: runs only tool (50) + synth (270 tok, 216 micros) = 266 micros.
+	childB, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptATool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+	})
+	acqB, _ := st.AcquireOrTakeoverLease(ctx, "w2", 30*time.Second, "demo_echo")
+	ckptBTool, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: childB.ID, WorkerID: "w2", FencingToken: acqB.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	spBTool := rec.Start(telemetry.SpanInput{RunID: childB.ID, TenantID: "t1", TraceID: "tr-b", Kind: domain.SpanKindTool, StepName: "tool_step"})
+	_, _ = spBTool.Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	spBSynth := rec.Start(telemetry.SpanInput{RunID: childB.ID, TenantID: "t1", TraceID: "tr-b", Kind: domain.SpanKindLLM, StepName: "synthesize_step"})
+	_, _ = spBSynth.Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	// Grandchild C forked from childB at tool_step: same 266 micros, 270 tokens.
+	grandC, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: childB.ID, CheckpointID: ckptBTool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+	})
+	spCTool := rec.Start(telemetry.SpanInput{RunID: grandC.ID, TenantID: "t1", TraceID: "tr-c", Kind: domain.SpanKindTool, StepName: "tool_step"})
+	_, _ = spCTool.Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	spCSynth := rec.Start(telemetry.SpanInput{RunID: grandC.ID, TenantID: "t1", TraceID: "tr-c", Kind: domain.SpanKindLLM, StepName: "synthesize_step"})
+	_, _ = spCSynth.Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	// Diff childB -> grandC MUST carry rootA's 304/430 plan prefix in AncestorPrefix/BasePrefix -> EffectiveTotal 570/700, Delta 0!
+	diff, err := st.DiffRuns(ctx, childB.ID, grandC.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff.Mode != "fork_aligned" || diff.DeltaPostFork.CostMicros != 0 || diff.EffectiveTotal.CostMicros != 570 || (diff.EffectiveTotal.InputTokens+diff.EffectiveTotal.OutputTokens) != 700 {
+		t.Fatalf("expected 570 micros / 700 tokens effective with 0 delta on grandchild diff, got %+v", diff)
+	}
+
+	// API checks: empty auth mode rejected, colliding fork idempotency_key returns 409, eval_exporter strips input_payload, TraceID filter works.
+	if _, err := auth.ParseAuthMode(""); err == nil {
+		t.Fatalf("expected empty auth mode to be rejected")
+	}
+	srv := api.NewServer(st)
+
+	// Invalid task_type rejected with 400.
+	badType := doAPIReq(t, srv, "POST", "/v1/runs", "t1", "operator", map[string]any{
+		"task_type": "typo_task", "input_payload": map[string]any{"k": 1},
+	})
+	if badType.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid task_type, got %d %s", badType.Code, badType.Body.String())
+	}
+
+	// Reusing rootA's idempotency_key on ForkRun returns 409 Conflict instead of returning rootA as 200!
+	clashFork := doAPIReq(t, srv, "POST", "/v1/runs/"+rootA.ID+"/fork", "t1", "operator", map[string]any{
+		"checkpoint_id": ckptATool.Checkpoint.ID, "idempotency_key": "root-idem-1", "fork_side_effect_mode": "new_operation",
+	})
+	if clashFork.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on fork idempotency_key collision with root run, got %d %s", clashFork.Code, clashFork.Body.String())
+	}
+
+	// eval-export omits InputPayload for eval_exporter while keeping OutputPayload & ancestor_prefix.
+	expResp := doAPIReq(t, srv, "GET", "/v1/runs/"+childB.ID+"/eval-export", "t1", "eval_exporter", nil)
+	if expResp.Code != http.StatusOK {
+		t.Fatalf("eval-export failed: %d %s", expResp.Code, expResp.Body.String())
+	}
+	if strings.Contains(expResp.Body.String(), `"InputPayload":{"`) {
+		t.Fatalf("eval-export leaked InputPayload to eval_exporter: %s", expResp.Body.String())
+	}
+	if !strings.Contains(expResp.Body.String(), `"ancestor_prefix"`) {
+		t.Fatalf("eval-export missing ancestor_prefix: %s", expResp.Body.String())
+	}
+
+	// ListRunsByTrace locates rootA even after >50 newer runs exist.
+	for i := 0; i < 52; i++ {
+		_, _, _ = st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "fill", TraceID: "tr-fill", TaskType: "demo_echo"})
+	}
+	traceRes := doAPIReq(t, srv, "GET", "/v1/runs?trace_id=tr-root", "t1", "viewer", nil)
+	if traceRes.Code != http.StatusOK || !strings.Contains(traceRes.Body.String(), rootA.ID) {
+		t.Fatalf("expected trace_id query to return %s, got %d %s", rootA.ID, traceRes.Code, traceRes.Body.String())
+	}
+}
+
+func TestHardening2_PermanentGateway400TransitionsRunToFailedAndSanitizesBearer(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th", TraceID: "tr", TaskType: "ticket_agent"})
+	gw := &llm.GatewayClient{
+		BaseURL: "http://gw.local",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body:       io.NopCloser(strings.NewReader(`{"error":"bad request Bearer leaked-jwt"}`)),
+				}, nil
+			}),
+		},
+	}
+
+	pool := worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, _ store.RunStore) error {
+		_, err := gw.ChatCompletions(execCtx, llm.ChatRequest{
+			RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken, ModelID: "gpt-4.1",
+		})
+		return err
+	}, worker.Config{LeaseTTL: 10 * time.Second, TaskTypes: []string{"ticket_agent"}})
+
+	worked, err := pool.StepOnce(ctx, "w-400")
+	if !worked || !errors.Is(err, domain.ErrPermanentFailure) {
+		t.Fatalf("expected ErrPermanentFailure, got worked=%v err=%v", worked, err)
+	}
+	got, _ := st.GetRun(ctx, run.ID)
+	if got.Status != domain.RunStatusFailed {
+		t.Fatalf("expected permanent 400 error to transition run to failed, got %s", got.Status)
+	}
+	if strings.Contains(got.ErrorMessage, "Bearer ") || strings.Contains(got.ErrorMessage, "leaked-jwt") {
+		t.Fatalf("bearer placeholder/secret leaked in error message: %q", got.ErrorMessage)
 	}
 }

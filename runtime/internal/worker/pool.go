@@ -124,6 +124,27 @@ func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
 	err = p.handler(execCtx, workerID, acq, p.store)
 	cancelExec()
 	hbWG.Wait()
+	if err != nil && errors.Is(err, domain.ErrPermanentFailure) && ctx.Err() == nil {
+		if cur, getErr := p.store.GetRun(ctx, acq.Run.ID); getErr == nil && cur.Status == domain.RunStatusRunning {
+			failed := domain.RunStatusFailed
+			_, _ = p.store.CommitTransaction(ctx, store.CommitRequest{
+				RunID:        acq.Run.ID,
+				WorkerID:     workerID,
+				FencingToken: acq.FencingToken,
+				NextStatus:   &failed,
+				ErrorMessage: domain.SanitizeErrorMessage(err.Error()),
+				Events: []store.NewEvent{
+					{
+						EventType: domain.EventRunFailed,
+						Payload: domain.RedactPayload(map[string]any{
+							"error":  domain.SanitizeErrorMessage(err.Error()),
+							"reason": "permanent_failure",
+						}),
+					},
+				},
+			})
+		}
+	}
 	return true, err
 }
 

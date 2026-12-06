@@ -35,3 +35,9 @@ ALTER TABLE events
 CREATE UNIQUE INDEX IF NOT EXISTS uq_events_run_takeover_claim
     ON events (run_id, idempotency_key, fencing_token)
     WHERE event_type = 'tool_takeover_claimed' AND idempotency_key IS NOT NULL;
+
+UPDATE events
+SET event_type = 'tool_takeover_claimed',
+    payload = payload - '_downgraded_event_type'
+WHERE event_type = 'tool_call_reconciling'
+  AND payload ? '_downgraded_event_type';

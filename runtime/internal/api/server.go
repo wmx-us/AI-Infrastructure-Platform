@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/auth"
@@ -83,7 +84,8 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
-	runs, err := s.store.ListRuns(r.Context(), p.TenantID, limit)
+	traceID := strings.TrimSpace(r.URL.Query().Get("trace_id"))
+	runs, err := s.store.ListRunsByTrace(r.Context(), p.TenantID, traceID, limit)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -123,6 +125,10 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TaskType == "" {
 		req.TaskType = "demo_echo"
+	}
+	if !domain.IsSupportedTaskType(req.TaskType) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("%s: %q", domain.ErrInvalidTaskType.Error(), req.TaskType))
+		return
 	}
 	run, created, err := s.store.CreateRun(r.Context(), store.CreateRunInput{
 		TenantID:       p.TenantID,
@@ -358,10 +364,13 @@ func (s *Server) handleEvalExport(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	ancestorPrefix, ckptPrefixes := store.ComputeExportCheckpointPrefixes(r.Context(), s.store, run, spans)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":    run,
-		"events": events,
-		"spans":  spans,
+		"run":                 auth.ProjectRunForEvalExport(run, p),
+		"events":              auth.ProjectEventsForEvalExport(events, p, run.TenantID),
+		"spans":               spans,
+		"ancestor_prefix":     ancestorPrefix,
+		"checkpoint_prefixes": ckptPrefixes,
 	})
 }
 
@@ -505,7 +514,9 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, domain.ErrInvalidJSON), errors.Is(err, domain.ErrInvalidCheckpoint), errors.Is(err, domain.ErrInvalidForkMode), errors.Is(err, domain.ErrInvalidApprovalState):
+	case errors.Is(err, domain.ErrIdempotencyConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrInvalidJSON), errors.Is(err, domain.ErrInvalidCheckpoint), errors.Is(err, domain.ErrInvalidForkMode), errors.Is(err, domain.ErrInvalidApprovalState), errors.Is(err, domain.ErrInvalidTaskType):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())

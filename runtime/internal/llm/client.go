@@ -246,7 +246,12 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 		if callErr != nil {
 			lastErr = callErr
 		} else {
-			lastErr = fmt.Errorf("gateway returned HTTP %d: %s", statusCode, domain.SanitizeErrorMessage(string(respBody)))
+			baseErr := fmt.Errorf("gateway returned HTTP %d: %s", statusCode, domain.SanitizeErrorMessage(string(respBody)))
+			if !retryable {
+				lastErr = fmt.Errorf("%w: %v", domain.ErrPermanentFailure, baseErr)
+			} else {
+				lastErr = baseErr
+			}
 		}
 		if !retryable || attempt+1 >= policy.MaxAttempts {
 			break
