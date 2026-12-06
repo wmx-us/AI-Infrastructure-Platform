@@ -1,0 +1,374 @@
+// Package recovery implements the unified tool-execution and crash-takeover
+// decision engine per ADR-0003. Same-worker retries and post-takeover recoveries
+// follow the exact same capability rules to prevent duplicate side effects.
+package recovery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"time"
+
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
+)
+
+// LookupStatus represents the outcome of querying a queryable downstream system.
+type LookupStatus string
+
+const (
+	// LookupStatusConfirmedApplied indicates the downstream receipt exists.
+	LookupStatusConfirmedApplied LookupStatus = "confirmed_applied"
+	// LookupStatusConfirmedAbsent indicates the downstream definitively confirms the request never took effect.
+	LookupStatusConfirmedAbsent LookupStatus = "confirmed_absent"
+	// LookupStatusPendingOrUnknown indicates receipt propagation lag or ambiguous query response.
+	LookupStatusPendingOrUnknown LookupStatus = "pending_or_unknown"
+)
+
+// ToolRequest describes an external side-effect invocation.
+type ToolRequest struct {
+	RunID          string
+	WorkerID       string
+	FencingToken   int64
+	StepName       string
+	ToolName       string
+	Capability     domain.ToolCapability
+	IdempotencyKey string
+	Args           map[string]any
+}
+
+// ToolOutcome describes the invocation result returned by a ToolDriver.
+type ToolOutcome struct {
+	Receipt   map[string]any
+	Ambiguous bool // e.g., HTTP 5xx or transport timeout where downstream effect is uncertain
+	Err       error
+}
+
+// LookupOutcome describes the result of checking downstream state for a queryable tool.
+type LookupOutcome struct {
+	Status  LookupStatus
+	Receipt map[string]any
+	Err     error
+}
+
+// ToolDriver abstracts the downstream external tool.
+type ToolDriver interface {
+	Execute(ctx context.Context, req ToolRequest) ToolOutcome
+	Lookup(ctx context.Context, req ToolRequest) LookupOutcome
+}
+
+// Config configures retry/reconciliation deadlines and sleep behavior.
+type Config struct {
+	RetryPolicy            retry.Policy
+	ReconcileMaxChecks     int
+	ReconcilePollPolicy    retry.Policy
+	LeaseTTL               time.Duration
+	Sleep                  func(context.Context, time.Duration) error
+	RNG                    *rand.Rand
+}
+
+// DefaultConfig returns sensible production defaults.
+func DefaultConfig() Config {
+	return Config{
+		RetryPolicy:         retry.DefaultPolicy(),
+		ReconcileMaxChecks:  4,
+		ReconcilePollPolicy: retry.DefaultPolicy(),
+		LeaseTTL:            30 * time.Second,
+		Sleep:               sleepWithContext,
+	}
+}
+
+// Executor coordinates Intent-Before-Call persistence and unified 3-way recovery.
+type Executor struct {
+	store store.RunStore
+	cfg   Config
+}
+
+// NewExecutor creates a unified tool recovery executor.
+func NewExecutor(s store.RunStore, cfg Config) *Executor {
+	if cfg.Sleep == nil {
+		cfg.Sleep = sleepWithContext
+	}
+	if cfg.RetryPolicy.MaxAttempts <= 0 {
+		cfg.RetryPolicy = retry.DefaultPolicy()
+	}
+	if cfg.ReconcileMaxChecks <= 0 {
+		cfg.ReconcileMaxChecks = 4
+	}
+	if cfg.ReconcilePollPolicy.MaxAttempts <= 0 {
+		cfg.ReconcilePollPolicy = retry.DefaultPolicy()
+	}
+	return &Executor{store: s, cfg: cfg}
+}
+
+// ExecuteOrRecover executes a tool step or recovers an unfinished tool call from priorEvents.
+// Both in-worker transient failure retries and post-crash worker takeovers pass through this exact path.
+func (e *Executor) ExecuteOrRecover(
+	ctx context.Context,
+	req ToolRequest,
+	priorEvents []domain.Event,
+	driver ToolDriver,
+) (map[string]any, error) {
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = fmt.Sprintf("%s:%s", req.RunID, req.StepName)
+	}
+
+	// Inspect prior event log for this step's idempotency_key.
+	started, completed, existingReceipt := inspectToolHistory(priorEvents, req.IdempotencyKey)
+	if completed {
+		return existingReceipt, nil
+	}
+
+	if !started {
+		// Intent-Before-Call: persist tool_call_started + idempotency_key BEFORE invoking external tool.
+		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+			RunID:        req.RunID,
+			WorkerID:     req.WorkerID,
+			FencingToken: req.FencingToken,
+			LeaseTTL:     e.cfg.LeaseTTL,
+			Events: []store.NewEvent{
+				{
+					EventType:      domain.EventToolCallStarted,
+					StepName:       req.StepName,
+					IdempotencyKey: req.IdempotencyKey,
+					ToolCapability: req.Capability,
+					Payload: domain.RedactPayload(map[string]any{
+						"tool_name": req.ToolName,
+						"args":      req.Args,
+					}),
+				},
+			},
+		}); err != nil {
+			return nil, err
+		}
+
+		outcome := driver.Execute(ctx, req)
+		if outcome.Err == nil && !outcome.Ambiguous {
+			return e.persistSuccess(ctx, req, outcome.Receipt)
+		}
+		if outcome.Err != nil && !outcome.Ambiguous {
+			return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
+		}
+	}
+
+	// Either we crashed after tool_call_started (started == true, !completed),
+	// OR the initial Execute returned an ambiguous failure (5xx / timeout).
+	// Unified 3-way capability decision applies identically to both cases.
+	switch req.Capability {
+	case domain.ToolCapabilityIdempotent:
+		return e.recoverIdempotent(ctx, req, driver)
+	case domain.ToolCapabilityQueryable:
+		return e.recoverQueryable(ctx, req, driver)
+	case domain.ToolCapabilityOpaque:
+		return nil, e.enterNeedsReconciliation(ctx, req, "opaque tool outcome unknown; automatic retry forbidden")
+	default:
+		return nil, e.enterNeedsReconciliation(ctx, req, fmt.Sprintf("unknown tool capability %q", req.Capability))
+	}
+}
+
+func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
+	for attempt := 0; attempt < e.cfg.RetryPolicy.MaxAttempts; attempt++ {
+		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+			RunID:        req.RunID,
+			WorkerID:     req.WorkerID,
+			FencingToken: req.FencingToken,
+			LeaseTTL:     e.cfg.LeaseTTL,
+			Events: []store.NewEvent{
+				{
+					EventType:      domain.EventToolCallReconciling,
+					StepName:       req.StepName,
+					IdempotencyKey: req.IdempotencyKey,
+					ToolCapability: req.Capability,
+					Payload: domain.RedactPayload(map[string]any{
+						"strategy": "idempotent_retry",
+						"attempt":  attempt + 1,
+					}),
+				},
+			},
+		}); err != nil {
+			return nil, err
+		}
+
+		outcome := driver.Execute(ctx, req)
+		if outcome.Err == nil && !outcome.Ambiguous {
+			return e.persistSuccess(ctx, req, outcome.Receipt)
+		}
+		if outcome.Err != nil && !outcome.Ambiguous {
+			return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
+		}
+
+		if attempt+1 < e.cfg.RetryPolicy.MaxAttempts {
+			if err := e.cfg.Sleep(ctx, e.cfg.RetryPolicy.Delay(attempt, e.cfg.RNG)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return nil, e.enterNeedsReconciliation(ctx, req, "idempotent tool exhausted retry attempts")
+}
+
+func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
+	for check := 0; check < e.cfg.ReconcileMaxChecks; check++ {
+		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+			RunID:        req.RunID,
+			WorkerID:     req.WorkerID,
+			FencingToken: req.FencingToken,
+			LeaseTTL:     e.cfg.LeaseTTL,
+			Events: []store.NewEvent{
+				{
+					EventType:      domain.EventToolCallReconciling,
+					StepName:       req.StepName,
+					IdempotencyKey: req.IdempotencyKey,
+					ToolCapability: req.Capability,
+					Payload: domain.RedactPayload(map[string]any{
+						"strategy": "queryable_lookup",
+						"check":    check + 1,
+					}),
+				},
+			},
+		}); err != nil {
+			return nil, err
+		}
+
+		lookup := driver.Lookup(ctx, req)
+		switch lookup.Status {
+		case LookupStatusConfirmedApplied:
+			return e.persistSuccess(ctx, req, lookup.Receipt)
+
+		case LookupStatusConfirmedAbsent:
+			// Only safe to re-send when downstream definitively confirms original request did not apply.
+			outcome := driver.Execute(ctx, req)
+			if outcome.Err == nil && !outcome.Ambiguous {
+				return e.persistSuccess(ctx, req, outcome.Receipt)
+			}
+			if outcome.Err != nil && !outcome.Ambiguous {
+				return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
+			}
+			// Ambiguous again: continue lookup loop rather than blindly re-sending.
+
+		case LookupStatusPendingOrUnknown:
+			// Receipt propagation lag or transient lookup error: keep polling until deadline.
+		}
+
+		if check+1 < e.cfg.ReconcileMaxChecks {
+			if err := e.cfg.Sleep(ctx, e.cfg.ReconcilePollPolicy.Delay(check, e.cfg.RNG)); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return nil, e.enterNeedsReconciliation(ctx, req, "queryable tool lookup exceeded reconciliation deadline")
+}
+
+func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt map[string]any) (map[string]any, error) {
+	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        req.RunID,
+		WorkerID:     req.WorkerID,
+		FencingToken: req.FencingToken,
+		LeaseTTL:     e.cfg.LeaseTTL,
+		Events: []store.NewEvent{
+			{
+				EventType:      domain.EventToolCallCompleted,
+				StepName:       req.StepName,
+				IdempotencyKey: req.IdempotencyKey,
+				ToolCapability: req.Capability,
+				Payload:        domain.RedactPayload(map[string]any{"receipt": receipt}),
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
+func (e *Executor) persistDefiniteFailure(ctx context.Context, req ToolRequest, toolErr error) error {
+	failedStatus := domain.RunStatusFailed
+	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        req.RunID,
+		WorkerID:     req.WorkerID,
+		FencingToken: req.FencingToken,
+		NextStatus:   &failedStatus,
+		ErrorMessage: toolErr.Error(),
+		Events: []store.NewEvent{
+			{
+				EventType:      domain.EventToolCallFailed,
+				StepName:       req.StepName,
+				IdempotencyKey: req.IdempotencyKey,
+				ToolCapability: req.Capability,
+				Payload:        domain.RedactPayload(map[string]any{"error": toolErr.Error()}),
+			},
+			{
+				EventType: domain.EventRunFailed,
+				StepName:  req.StepName,
+				Payload:   domain.RedactPayload(map[string]any{"error": toolErr.Error()}),
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return toolErr
+}
+
+func (e *Executor) enterNeedsReconciliation(ctx context.Context, req ToolRequest, reason string) error {
+	reconStatus := domain.RunStatusNeedsReconciliation
+	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        req.RunID,
+		WorkerID:     req.WorkerID,
+		FencingToken: req.FencingToken,
+		NextStatus:   &reconStatus,
+		ErrorMessage: reason,
+		Events: []store.NewEvent{
+			{
+				EventType:      domain.EventRunNeedsReconciliation,
+				StepName:       req.StepName,
+				IdempotencyKey: req.IdempotencyKey,
+				ToolCapability: req.Capability,
+				Payload:        domain.RedactPayload(map[string]any{"reason": reason}),
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return errors.Join(domain.ErrNeedsReconciliation, errors.New(reason))
+}
+
+func inspectToolHistory(events []domain.Event, idempotencyKey string) (started bool, completed bool, receipt map[string]any) {
+	for _, ev := range events {
+		if ev.IdempotencyKey != idempotencyKey {
+			continue
+		}
+		switch ev.EventType {
+		case domain.EventToolCallStarted:
+			started = true
+		case domain.EventToolCallCompleted:
+			completed = true
+			var wrapper struct {
+				Receipt map[string]any `json:"receipt"`
+			}
+			if err := json.Unmarshal(ev.Payload, &wrapper); err == nil {
+				receipt = wrapper.Receipt
+			}
+			return true, true, receipt
+		}
+	}
+	return started, false, nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

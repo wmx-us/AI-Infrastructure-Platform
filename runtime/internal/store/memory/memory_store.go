@@ -1,0 +1,348 @@
+// Package memory provides a strict transactional in-memory RunStore for fast,
+// deterministic unit and Phase 1 fault-injection tests without requiring PostgreSQL.
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
+)
+
+// Store implements store.RunStore with mutex-serialized transactions and injectable time.
+type Store struct {
+	mu          sync.Mutex
+	now         func() time.Time
+	seqGen      atomic.Int64
+	runs        map[string]domain.Run
+	runOrder    []string
+	idempotency map[string]string // tenant_id + "\x00" + idempotency_key -> run_id
+	events      map[string][]domain.Event
+	checkpoints map[string][]domain.Checkpoint
+}
+
+// New creates a transactional memory store. If nowFn is nil, time.Now is used.
+func New(nowFn func() time.Time) *Store {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Store{
+		now:         nowFn,
+		runs:        make(map[string]domain.Run),
+		idempotency: make(map[string]string),
+		events:      make(map[string][]domain.Event),
+		checkpoints: make(map[string][]domain.Checkpoint),
+	}
+}
+
+func (s *Store) nextID(prefix string) string {
+	n := s.seqGen.Add(1)
+	return fmt.Sprintf("%s-%06d", prefix, n)
+}
+
+func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Run, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if in.IdempotencyKey != "" {
+		idemKey := in.TenantID + "\x00" + in.IdempotencyKey
+		if existingID, ok := s.idempotency[idemKey]; ok {
+			return cloneRun(s.runs[existingID]), false, nil
+		}
+	}
+
+	now := s.now()
+	runID := s.nextID("run")
+	input := in.InputPayload
+	if len(input) == 0 {
+		input = json.RawMessage(`{}`)
+	}
+
+	run := domain.Run{
+		ID:                     runID,
+		TenantID:               in.TenantID,
+		ThreadID:               in.ThreadID,
+		TraceID:                in.TraceID,
+		IdempotencyKey:         in.IdempotencyKey,
+		Status:                 domain.RunStatusQueued,
+		FencingToken:           0,
+		LastEventSeq:           1,
+		ParentRunID:            in.ParentRunID,
+		ForkedFromCheckpointID: in.ForkedFromCheckpointID,
+		ModelID:                in.ModelID,
+		PromptVersion:          in.PromptVersion,
+		PricingVersion:         in.PricingVersion,
+		InputPayload:           append(json.RawMessage(nil), input...),
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}
+
+	s.runs[runID] = run
+	s.runOrder = append(s.runOrder, runID)
+	if in.IdempotencyKey != "" {
+		s.idempotency[in.TenantID+"\x00"+in.IdempotencyKey] = runID
+	}
+
+	s.events[runID] = []domain.Event{
+		{
+			ID:           s.seqGen.Add(1),
+			RunID:        runID,
+			Seq:          1,
+			EventType:    domain.EventRunQueued,
+			FencingToken: 0,
+			Payload:      json.RawMessage(`{}`),
+			CreatedAt:    now,
+		},
+	}
+	return cloneRun(run), true, nil
+}
+
+func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, leaseTTL time.Duration) (*store.LeaseAcquisition, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	for _, runID := range s.runOrder {
+		run := s.runs[runID]
+		// Candidate check matching ADR-0003: queued OR running with expired lease.
+		eligible := run.Status == domain.RunStatusQueued ||
+			(run.Status == domain.RunStatusRunning && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.Before(now))
+		if !eligible {
+			continue
+		}
+
+		// Atomic CAS equivalent: verify status, lease expiration, and expected fencing_token.
+		expectedToken := run.FencingToken
+		if run.FencingToken != expectedToken {
+			continue
+		}
+
+		expiresAt := now.Add(leaseTTL)
+		run.LeaseOwner = workerID
+		run.LeaseExpiresAt = &expiresAt
+		run.FencingToken = expectedToken + 1
+		run.Status = domain.RunStatusRunning
+		run.LastEventSeq++
+		run.UpdatedAt = now
+		s.runs[runID] = run
+
+		ev := domain.Event{
+			ID:           s.seqGen.Add(1),
+			RunID:        runID,
+			Seq:          run.LastEventSeq,
+			EventType:    domain.EventLeaseAcquired,
+			WorkerID:     workerID,
+			FencingToken: run.FencingToken,
+			Payload:      domain.RedactPayload(map[string]any{"lease_expires_at": expiresAt.UTC().Format(time.RFC3339Nano)}),
+			CreatedAt:    now,
+		}
+		s.events[runID] = append(s.events[runID], ev)
+
+		evs := make([]domain.Event, len(s.events[runID]))
+		copy(evs, s.events[runID])
+
+		var latestCkpt *domain.Checkpoint
+		ckpts := s.checkpoints[runID]
+		if len(ckpts) > 0 {
+			c := ckpts[len(ckpts)-1]
+			latestCkpt = &c
+		}
+
+		return &store.LeaseAcquisition{
+			Run:          cloneRun(run),
+			Events:       evs,
+			LatestCkpt:   latestCkpt,
+			FencingToken: run.FencingToken,
+		}, nil
+	}
+
+	return nil, domain.ErrNoRunnableWork
+}
+
+func (s *Store) RenewLease(_ context.Context, runID, workerID string, fencingToken int64, leaseTTL time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run, ok := s.runs[runID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if run.Status != domain.RunStatusRunning || run.LeaseOwner != workerID || run.FencingToken != fencingToken {
+		return domain.ErrLeaseLost
+	}
+
+	now := s.now()
+	expiresAt := now.Add(leaseTTL)
+	run.LeaseExpiresAt = &expiresAt
+	run.UpdatedAt = now
+	s.runs[runID] = run
+	return nil
+}
+
+func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*store.CommitResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run, ok := s.runs[req.RunID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+
+	// Ownership verification inside the transaction lock: must match running + owner + fencing_token.
+	if run.Status != domain.RunStatusRunning || run.LeaseOwner != req.WorkerID || run.FencingToken != req.FencingToken {
+		return nil, domain.ErrLeaseLost
+	}
+
+	now := s.now()
+	nextSeq := run.LastEventSeq
+	appended := make([]domain.Event, 0, len(req.Events))
+	for _, evIn := range req.Events {
+		nextSeq++
+		payload := evIn.Payload
+		if len(payload) == 0 {
+			payload = json.RawMessage(`{}`)
+		}
+		ev := domain.Event{
+			ID:             s.seqGen.Add(1),
+			RunID:          req.RunID,
+			Seq:            nextSeq,
+			EventType:      evIn.EventType,
+			StepName:       evIn.StepName,
+			WorkerID:       req.WorkerID,
+			FencingToken:   req.FencingToken,
+			IdempotencyKey: evIn.IdempotencyKey,
+			ToolCapability: evIn.ToolCapability,
+			Payload:        append(json.RawMessage(nil), payload...),
+			CreatedAt:      now,
+		}
+		appended = append(appended, ev)
+	}
+
+	var savedCkpt *domain.Checkpoint
+	if req.Checkpoint != nil {
+		ckptID := req.Checkpoint.ID
+		if ckptID == "" {
+			ckptID = s.nextID("ckpt")
+		}
+		pw := req.Checkpoint.PendingWrites
+		if len(pw) == 0 {
+			pw = json.RawMessage(`[]`)
+		}
+		ckpt := domain.Checkpoint{
+			ID:                 ckptID,
+			RunID:              req.RunID,
+			ThreadID:           run.ThreadID,
+			StepName:           req.Checkpoint.StepName,
+			CoveredEventSeq:    nextSeq,
+			StateSnapshot:      append(json.RawMessage(nil), req.Checkpoint.StateSnapshot...),
+			PendingWrites:      append(json.RawMessage(nil), pw...),
+			ParentCheckpointID: req.Checkpoint.ParentCheckpointID,
+			CreatedAt:          now,
+		}
+		// Enforce UNIQUE (run_id, covered_event_seq)
+		for _, existing := range s.checkpoints[req.RunID] {
+			if existing.CoveredEventSeq == ckpt.CoveredEventSeq {
+				return nil, fmt.Errorf("duplicate checkpoint covered_event_seq %d", ckpt.CoveredEventSeq)
+			}
+		}
+		savedCkpt = &ckpt
+	}
+
+	// Commit everything atomically after all validations pass.
+	s.events[req.RunID] = append(s.events[req.RunID], appended...)
+	if savedCkpt != nil {
+		s.checkpoints[req.RunID] = append(s.checkpoints[req.RunID], *savedCkpt)
+	}
+
+	run.LastEventSeq = nextSeq
+	run.UpdatedAt = now
+	if req.LeaseTTL > 0 {
+		exp := now.Add(req.LeaseTTL)
+		run.LeaseExpiresAt = &exp
+	}
+	if len(req.OutputPayload) > 0 {
+		run.OutputPayload = append(json.RawMessage(nil), req.OutputPayload...)
+	}
+	if req.ErrorMessage != "" {
+		run.ErrorMessage = req.ErrorMessage
+	}
+	if req.NextStatus != nil {
+		run.Status = *req.NextStatus
+		if *req.NextStatus != domain.RunStatusRunning {
+			run.LeaseOwner = ""
+			run.LeaseExpiresAt = nil
+		}
+		if *req.NextStatus == domain.RunStatusCompleted || *req.NextStatus == domain.RunStatusFailed || *req.NextStatus == domain.RunStatusCancelled {
+			t := now
+			run.CompletedAt = &t
+		}
+	}
+	s.runs[req.RunID] = run
+
+	return &store.CommitResult{
+		LastEventSeq: nextSeq,
+		Events:       appended,
+		Checkpoint:   savedCkpt,
+	}, nil
+}
+
+func (s *Store) GetRun(_ context.Context, runID string) (domain.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run, ok := s.runs[runID]
+	if !ok {
+		return domain.Run{}, domain.ErrNotFound
+	}
+	return cloneRun(run), nil
+}
+
+func (s *Store) ListEvents(_ context.Context, runID string) ([]domain.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.runs[runID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	evs := s.events[runID]
+	out := make([]domain.Event, len(evs))
+	copy(out, evs)
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	return out, nil
+}
+
+func (s *Store) ListCheckpoints(_ context.Context, runID string) ([]domain.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.runs[runID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	ckpts := s.checkpoints[runID]
+	out := make([]domain.Checkpoint, len(ckpts))
+	copy(out, ckpts)
+	sort.Slice(out, func(i, j int) bool { return out[i].CoveredEventSeq < out[j].CoveredEventSeq })
+	return out, nil
+}
+
+func cloneRun(r domain.Run) domain.Run {
+	if r.LeaseExpiresAt != nil {
+		t := *r.LeaseExpiresAt
+		r.LeaseExpiresAt = &t
+	}
+	if r.CompletedAt != nil {
+		t := *r.CompletedAt
+		r.CompletedAt = &t
+	}
+	r.InputPayload = append(json.RawMessage(nil), r.InputPayload...)
+	if len(r.OutputPayload) > 0 {
+		r.OutputPayload = append(json.RawMessage(nil), r.OutputPayload...)
+	}
+	return r
+}
