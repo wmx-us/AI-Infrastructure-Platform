@@ -10,3 +10,4 @@
 | [ADR-0004](0004-runtime-go-package-and-recovery-engine.md) | Runtime Go 包结构、事务存储接口与故障注入测试架构 | Accepted | Phase 1 / Weeks 1–4 |
 | [ADR-0005](0005-atomic-tool-claim-lease-cancel-and-boundary-sanitization.md) | 工具原子认领、丢租取消传播与持久化边界白名单脱敏 | Accepted | Phase 1 / Weeks 1–4 |
 | [ADR-0006](0006-pgx-driver-wiring-and-runtime-cli.md) | 接入 pgx/v5 PostgreSQL 驱动与 runtime CLI 入口 | Accepted | Phase 1 / Weeks 1–4 |
+| [ADR-0007](0007-isolated-pg-tests-incremental-migrations-and-concurrency-fixes.md) | 隔离测试库、增量版本迁移、并发认领与 JSON 精度修复 | Accepted | Phase 1 / Weeks 1–4 |
