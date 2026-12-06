@@ -33,6 +33,11 @@ class RunTraceSample:
     prefix_input_tokens: int = 0
     prefix_output_tokens: int = 0
     prefix_cost_micros: int = 0
+    ancestor_prefix_duration_ms: int = 0
+    ancestor_prefix_input_tokens: int = 0
+    ancestor_prefix_output_tokens: int = 0
+    ancestor_prefix_cost_micros: int = 0
+    checkpoint_prefixes: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -47,6 +52,7 @@ class CaseEvaluation:
     input_tokens: int
     output_tokens: int
     cost_micros: int
+    unknown_pricing_spans: int = 0
 
 
 @dataclass
@@ -78,6 +84,7 @@ class DiffReport:
     effective_total_cost_micros: int
     effective_avg_duration_ms: float = 0.0
     effective_total_tokens: int = 0
+    pricing_status: str = "complete"
     case_results: list[dict[str, Any]] = field(default_factory=list)
 
     def to_api_payload(self) -> dict[str, Any]:
@@ -102,6 +109,7 @@ class DiffReport:
                 "effective_avg_duration_ms": round(self.effective_avg_duration_ms, 2),
                 "effective_total_tokens": self.effective_total_tokens,
                 "effective_total_cost_micros": self.effective_total_cost_micros,
+                "pricing_status": self.pricing_status,
                 "base": vars(self.base_metrics),
                 "compare": vars(self.compare_metrics),
                 "cases": self.case_results,

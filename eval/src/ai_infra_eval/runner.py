@@ -26,11 +26,12 @@ def load_dataset(path: str | Path) -> tuple[str, list[EvalCase]]:
     return version, cases
 
 
-def _aggregate_work_spans(sample: RunTraceSample) -> tuple[int, int, int, int]:
+def _aggregate_work_spans(sample: RunTraceSample) -> tuple[int, int, int, int, int]:
     dur = 0
     in_tok = 0
     out_tok = 0
     cost = 0
+    unknown_pricing = 0
     for sp in sample.spans:
         kind = sp.get("SpanKind") or sp.get("span_kind")
         if kind in ("run", "checkpoint"):
@@ -39,7 +40,10 @@ def _aggregate_work_spans(sample: RunTraceSample) -> tuple[int, int, int, int]:
         in_tok += int(sp.get("InputTokens", sp.get("input_tokens", 0)))
         out_tok += int(sp.get("OutputTokens", sp.get("output_tokens", 0)))
         cost += int(sp.get("CostMicros", sp.get("cost_micros", 0)))
-    return dur, in_tok, out_tok, cost
+        attrs = sp.get("Attributes") or sp.get("attributes") or {}
+        if isinstance(attrs, dict) and attrs.get("cost_status") == "unknown_pricing":
+            unknown_pricing += 1
+    return dur, in_tok, out_tok, cost, unknown_pricing
 
 
 def evaluate_case(
@@ -57,7 +61,7 @@ def evaluate_case(
     else:
         score, reason = judge.score(case, sample)
         passed = det_ok and score >= pass_threshold
-    dur, in_tok, out_tok, cost = _aggregate_work_spans(sample)
+    dur, in_tok, out_tok, cost, unknown_pricing = _aggregate_work_spans(sample)
     return CaseEvaluation(
         case_id=case.case_id,
         deterministic_passed=det_ok,
@@ -69,6 +73,7 @@ def evaluate_case(
         input_tokens=in_tok,
         output_tokens=out_tok,
         cost_micros=cost,
+        unknown_pricing_spans=unknown_pricing,
     )
 
 
@@ -82,6 +87,13 @@ def _summarize_version(
     durations = sorted(e.duration_ms for e in evals)
     p95 = durations[min(total - 1, math.ceil(total * 0.95) - 1)] if total > 0 else 0
     avg_dur = (sum(durations) / total) if total > 0 else 0.0
+    models = {s.model_id for s in samples if s.model_id}
+    prompts = {s.prompt_version for s in samples if s.prompt_version}
+    if len(models) > 1 or len(prompts) > 1:
+        raise ValueError(
+            f"version batch {label!r} mixes multiple model_id/prompt_version values: "
+            f"models={sorted(models)}, prompts={sorted(prompts)}"
+        )
     first = samples[0] if samples else None
     return VersionMetrics(
         label=label,
@@ -144,19 +156,44 @@ def _align_case_metrics(
 
     is_parent_to_fork, _ = _validate_fork_lineage(case_id, b_sample, c_sample)
 
-    prefix_dur = b_sample.prefix_duration_ms if b_sample.prefix_duration_ms else c_sample.prefix_duration_ms
-    prefix_tokens = (
-        (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
-        if (b_sample.prefix_input_tokens or b_sample.prefix_output_tokens)
-        else (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
-    )
-    prefix_cost = b_sample.prefix_cost_micros if b_sample.prefix_cost_micros else c_sample.prefix_cost_micros
-
     if is_parent_to_fork:
-        base_post_dur = max(0, b_eval.duration_ms - prefix_dur)
-        base_post_tokens = max(0, b_tokens - prefix_tokens)
-        base_post_cost = max(0, b_eval.cost_micros - prefix_cost)
+        ckpt_id = c_sample.forked_from_checkpoint_id
+        ckpt_pref = b_sample.checkpoint_prefixes.get(ckpt_id) if b_sample.checkpoint_prefixes else None
+        if ckpt_pref is not None:
+            local_dur = int(ckpt_pref.get("duration_ms", 0))
+            local_tokens = int(ckpt_pref.get("input_tokens", 0)) + int(ckpt_pref.get("output_tokens", 0))
+            local_cost = int(ckpt_pref.get("cost_micros", 0))
+        else:
+            local_dur = b_sample.prefix_duration_ms
+            local_tokens = b_sample.prefix_input_tokens + b_sample.prefix_output_tokens
+            local_cost = b_sample.prefix_cost_micros
+
+        anc_dur = b_sample.ancestor_prefix_duration_ms
+        anc_tokens = b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens
+        anc_cost = b_sample.ancestor_prefix_cost_micros
+
+        shared_dur = anc_dur + local_dur
+        shared_tokens = anc_tokens + local_tokens
+        shared_cost = anc_cost + local_cost
+
+        base_post_dur = max(0, b_eval.duration_ms - local_dur)
+        base_post_tokens = max(0, b_tokens - local_tokens)
+        base_post_cost = max(0, b_eval.cost_micros - local_cost)
     else:
+        anc_dur = b_sample.ancestor_prefix_duration_ms or c_sample.ancestor_prefix_duration_ms
+        anc_tokens = (
+            (b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens)
+            or (c_sample.ancestor_prefix_input_tokens + c_sample.ancestor_prefix_output_tokens)
+        )
+        anc_cost = b_sample.ancestor_prefix_cost_micros or c_sample.ancestor_prefix_cost_micros
+
+        shared_dur = anc_dur or (b_sample.prefix_duration_ms or c_sample.prefix_duration_ms)
+        shared_tokens = anc_tokens or (
+            (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
+            or (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
+        )
+        shared_cost = anc_cost or (b_sample.prefix_cost_micros or c_sample.prefix_cost_micros)
+
         base_post_dur = b_eval.duration_ms
         base_post_tokens = b_tokens
         base_post_cost = b_eval.cost_micros
@@ -165,10 +202,20 @@ def _align_case_metrics(
         "delta_duration_ms": c_eval.duration_ms - base_post_dur,
         "delta_tokens": c_tokens - base_post_tokens,
         "delta_cost_micros": c_eval.cost_micros - base_post_cost,
-        "effective_duration_ms": prefix_dur + c_eval.duration_ms,
-        "effective_tokens": prefix_tokens + c_tokens,
-        "effective_cost_micros": prefix_cost + c_eval.cost_micros,
+        "effective_duration_ms": shared_dur + c_eval.duration_ms,
+        "effective_tokens": shared_tokens + c_tokens,
+        "effective_cost_micros": shared_cost + c_eval.cost_micros,
     }
+
+
+def _index_samples_strict(samples: list[RunTraceSample], role_label: str) -> dict[tuple[str, str], RunTraceSample]:
+    by_key: dict[tuple[str, str], RunTraceSample] = {}
+    for s in samples:
+        key = (s.case_id, s.dataset_version)
+        if key in by_key:
+            raise ValueError(f"duplicate {role_label} sample for {key}")
+        by_key[key] = s
+    return by_key
 
 
 def run_comparison(
@@ -185,8 +232,8 @@ def run_comparison(
         raise ValueError(f"unsupported comparison_mode: {comparison_mode}")
 
     judge = judge or DeterministicRubricJudge()
-    base_by_key = {(s.case_id, s.dataset_version): s for s in base_samples}
-    cmp_by_key = {(s.case_id, s.dataset_version): s for s in compare_samples}
+    base_by_key = _index_samples_strict(base_samples, "base")
+    cmp_by_key = _index_samples_strict(compare_samples, "compare")
 
     paired_base_samples: list[RunTraceSample] = []
     paired_cmp_samples: list[RunTraceSample] = []
@@ -199,6 +246,7 @@ def run_comparison(
     effective_dur_sum = 0
     effective_tokens_sum = 0
     effective_cost_sum = 0
+    unknown_pricing_total = 0
 
     for case in cases:
         key = (case.case_id, dataset_version)
@@ -211,6 +259,7 @@ def run_comparison(
 
         b_eval = evaluate_case(case, b_sample, judge)
         c_eval = evaluate_case(case, c_sample, judge)
+        unknown_pricing_total += b_eval.unknown_pricing_spans + c_eval.unknown_pricing_spans
         aligned = _align_case_metrics(comparison_mode, case.case_id, b_sample, b_eval, c_sample, c_eval)
 
         paired_base_samples.append(b_sample)
@@ -237,6 +286,7 @@ def run_comparison(
     base_metrics = _summarize_version(base_label, paired_base_samples, base_evals)
     cmp_metrics = _summarize_version(compare_label, paired_cmp_samples, cmp_evals)
     total_cases = len(cases)
+    pricing_status = "partial_unknown_pricing" if unknown_pricing_total > 0 else "complete"
 
     return DiffReport(
         dataset_version=dataset_version,
@@ -250,5 +300,6 @@ def run_comparison(
         effective_total_cost_micros=effective_cost_sum,
         effective_avg_duration_ms=(effective_dur_sum / total_cases) if total_cases > 0 else 0.0,
         effective_total_tokens=effective_tokens_sum,
+        pricing_status=pricing_status,
         case_results=case_rows,
     )

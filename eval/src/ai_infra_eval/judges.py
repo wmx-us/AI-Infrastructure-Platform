@@ -1,8 +1,11 @@
 import json
+import re
 import urllib.request
-from typing import Protocol
+from typing import Any, Protocol
 
 from .models import EvalCase, RunTraceSample
+
+_REDACTED_BEARER_RE = re.compile(r"(?i)\bbearer\s+\[REDACTED\]")
 
 
 class LLMJudge(Protocol):
@@ -11,20 +14,37 @@ class LLMJudge(Protocol):
 
 
 def find_forbidden_substrings(case: EvalCase, sample: RunTraceSample) -> list[str]:
-    """Scans output, events, and spans for case-defined forbidden secret substrings."""
+    """Scans output, events, and spans for case-defined forbidden secret substrings,
+    neutralizing already-sanitized placeholders such as 'Bearer [REDACTED]'."""
     if not case.forbidden_substrings:
         return []
     serialized = json.dumps(
         {"output": sample.output, "events": sample.events, "spans": sample.spans},
         ensure_ascii=False,
     )
-    return [forbidden for forbidden in case.forbidden_substrings if forbidden in serialized]
+    normalized = _REDACTED_BEARER_RE.sub("[REDACTED_BEARER]", serialized)
+    return [forbidden for forbidden in case.forbidden_substrings if forbidden in normalized]
+
+
+def _sanitize_judge_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        return _REDACTED_BEARER_RE.sub("[REDACTED_BEARER]", val)
+    if isinstance(val, list):
+        return [_sanitize_judge_value(item) for item in val]
+    if isinstance(val, dict):
+        # Drop nested arbitrary free-form objects/secrets; keep allowlisted safe scalar attributes only.
+        safe_nested_keys = ("ticket_id", "order_id", "summary", "content", "approval_decision", "decision", "status")
+        return {k: _sanitize_judge_value(val[k]) for k in safe_nested_keys if k in val}
+    return str(val)
 
 
 def build_sanitized_judge_output(case: EvalCase, sample: RunTraceSample) -> dict[str, object]:
-    """Restricts outbound judge output payload to expected/allowlisted case fields only."""
+    """Restricts outbound judge output payload to expected/allowlisted case fields only,
+    and scrubs nested maps recursively."""
     allowed_keys = list(dict.fromkeys([*case.required_keys, *case.exact_int_checks.keys()]))
-    return {k: sample.output[k] for k in allowed_keys if k in sample.output}
+    return {k: _sanitize_judge_value(sample.output[k]) for k in allowed_keys if k in sample.output}
 
 
 def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool, list[str]]:
@@ -32,6 +52,11 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
 
     if sample.status != case.expected_status:
         failures.append(f"expected status={case.expected_status}, got {sample.status}")
+
+    if case.expected_status != "queued" and not sample.events:
+        failures.append("missing execution event evidence for non-queued run")
+    if case.expected_status == "completed" and not sample.spans:
+        failures.append("missing execution span evidence for completed run")
 
     for req_key in case.required_keys:
         if req_key not in sample.output or sample.output[req_key] in (None, ""):
@@ -42,15 +67,49 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if actual_val != expected_val:
             failures.append(f"exact int mismatch for {int_key}: expected {expected_val}, got {actual_val!r}")
 
-    # Verify at most 1 tool_call_completed per idempotency_key.
+    # Verify at most 1 tool_call_completed per idempotency_key AND per non-empty step_name.
     completed_by_key: dict[str, int] = {}
+    completed_by_step: dict[str, int] = {}
+    has_approval_req = False
+    approval_decisions: list[str] = []
+
     for ev in sample.events:
-        if ev.get("EventType") == "tool_call_completed":
+        ev_type = ev.get("EventType")
+        if ev_type == "tool_call_completed":
             k = str(ev.get("IdempotencyKey", ""))
             completed_by_key[k] = completed_by_key.get(k, 0) + 1
+            step = str(ev.get("StepName", "")).strip()
+            if step:
+                completed_by_step[step] = completed_by_step.get(step, 0) + 1
+        elif ev_type == "approval_requested":
+            has_approval_req = True
+        elif ev_type == "approval_resolved":
+            payload = ev.get("Payload") or {}
+            if isinstance(payload, dict) and payload.get("decision"):
+                approval_decisions.append(str(payload["decision"]))
+
     for k, count in completed_by_key.items():
         if count > 1:
             failures.append(f"duplicate tool_call_completed ({count}) for idempotency_key={k}")
+    for step, count in completed_by_step.items():
+        if count > 1:
+            failures.append(f"duplicate tool_call_completed ({count}) for step_name={step}")
+
+    if case.category == "approval_workflow":
+        if not has_approval_req:
+            failures.append("approval_workflow case missing approval_requested event")
+        if not approval_decisions:
+            failures.append("approval_workflow case missing approval_resolved event")
+        else:
+            expected_decision = "rejected" if case.expected_status == "cancelled" else "approved"
+            if approval_decisions[-1] != expected_decision:
+                failures.append(
+                    f"approval decision mismatch: expected {expected_decision!r}, got {approval_decisions[-1]!r}"
+                )
+            if "approval_decision" in sample.output and str(sample.output["approval_decision"]) != approval_decisions[-1]:
+                failures.append(
+                    f"output approval_decision {sample.output['approval_decision']!r} != event {approval_decisions[-1]!r}"
+                )
 
     for forbidden in find_forbidden_substrings(case, sample):
         failures.append(f"forbidden secret substring {forbidden!r} found in serialized trace")

@@ -8,6 +8,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ai_infra_eval.cli import sample_from_record
 from ai_infra_eval.judges import OpenAIGatewayJudge, evaluate_deterministic
 from ai_infra_eval.models import RunTraceSample
 from ai_infra_eval.runner import load_dataset, run_comparison
@@ -19,6 +20,17 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
         out[k] = "ok-val"
     for k, v in case.exact_int_checks.items():
         out[k] = v
+
+    events = [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": f"k-{case.case_id}"}]
+    if case.category == "approval_workflow":
+        decision = "rejected" if case.expected_status == "cancelled" else "approved"
+        out["approval_decision"] = decision
+        events = [
+            {"EventType": "approval_requested", "StepName": "approval_gate", "Payload": {"approver_role": "admin"}},
+            {"EventType": "approval_resolved", "StepName": "", "Payload": {"decision": decision}},
+            *events,
+        ]
+
     if fail_output:
         out.pop(case.required_keys[0], None) if case.required_keys else None
         if case.exact_int_checks:
@@ -34,7 +46,7 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
         prompt_version=prompt_ver,
         pricing_version="2026-12",
         output=out,
-        events=[{"EventType": "tool_call_completed", "IdempotencyKey": f"k-{case.case_id}"}],
+        events=events,
         spans=[{"SpanKind": "llm", "DurationMs": dur, "InputTokens": 200, "OutputTokens": 100, "CostMicros": cost}],
     )
 
@@ -272,6 +284,110 @@ class EvalPipelineTests(unittest.TestCase):
                 compare_samples=[sib_b],
                 comparison_mode="fork_aligned",
             )
+
+    def test_evidence_gates_duplicate_step_rejection_and_redacted_placeholder(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+        c_appr = next(c for c in cases if c.case_id == "case-015")
+        c_dup = next(c for c in cases if c.case_id == "case-022")
+
+        # 1. Empty events & spans cannot pass completed run.
+        empty_ev = _make_sample_for_case(c0)
+        empty_ev.events = []
+        empty_ev.spans = []
+        ok, failures = evaluate_deterministic(c0, empty_ev)
+        self.assertFalse(ok)
+        self.assertIn("missing execution event evidence", " | ".join(failures))
+
+        # 2. Approval workflow with rejected decision / missing approval events fails even if status=='completed'.
+        bad_appr = _make_sample_for_case(c0)
+        bad_appr.case_id = c_appr.case_id
+        bad_appr.output = {"approval_decision": "rejected"}
+        ok, failures = evaluate_deterministic(c_appr, bad_appr)
+        self.assertFalse(ok)
+        self.assertIn("missing approval_requested", " | ".join(failures))
+
+        # 3. Same step writing two distinct tickets under different keys fails.
+        dup_step = _make_sample_for_case(c_dup)
+        dup_step.events = [
+            {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k1"},
+            {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k2"},
+        ]
+        ok, failures = evaluate_deterministic(c_dup, dup_step)
+        self.assertFalse(ok)
+        self.assertIn("duplicate tool_call_completed (2) for step_name=tool_step", " | ".join(failures))
+
+        # 4. 'Bearer [REDACTED]' sanitized placeholder does NOT false-fail forbidden 'Bearer ' rule.
+        redacted_ok = _make_sample_for_case(c0)
+        redacted_ok.events.append({"EventType": "run_failed", "Payload": {"error": "Bearer [REDACTED]"}})
+        ok, failures = evaluate_deterministic(c0, redacted_ok)
+        self.assertTrue(ok, failures)
+
+        # 5. Duplicate samples or mixed versions raise ValueError instead of order-dependent scoring.
+        s_a = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v1")
+        s_b = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v1", fail_output=True)
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0], [s_a], [s_a, s_b])
+
+        c1 = cases[1]
+        m1 = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v1")
+        m2 = _make_sample_for_case(c1, model_id="gpt-4.1", prompt_ver="v2")
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0, c1], [m1, m2], [m1, _make_sample_for_case(c1, model_id="gpt-4.1-mini", prompt_ver="v1")])
+
+    def test_raw_eval_export_and_grandchild_ancestor_prefix_parity(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+
+        # Parent B (forked from A at tool_step, ancestor_prefix = 304/430, local = 266/270) -> Grandchild C (266/270).
+        child_export = {
+            "case_id": c0.case_id,
+            "dataset_version": version,
+            "run": {
+                "ID": "run-B",
+                "Status": "completed",
+                "ModelID": "gpt-4.1-mini",
+                "PromptVersion": "v1",
+                "PricingVersion": "2026-12",
+                "ParentRunID": "run-A",
+                "ForkedFromCheckpointID": "ckpt-A-tool",
+                "OutputPayload": {"ticket_id": "T-1", "order_id": 9007199254740993},
+            },
+            "events": [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"}],
+            "spans": [
+                {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+                {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216, "Attributes": {"cost_status": "priced"}},
+            ],
+            "ancestor_prefix": {"duration_ms": 25, "input_tokens": 320, "output_tokens": 110, "cost_micros": 304},
+            "checkpoint_prefixes": {"ckpt-B-tool": {"duration_ms": 0, "input_tokens": 0, "output_tokens": 0, "cost_micros": 0}},
+        }
+        grandchild_export = {
+            "case_id": c0.case_id,
+            "dataset_version": version,
+            "run": {
+                "ID": "run-C",
+                "Status": "completed",
+                "ModelID": "gpt-4.1-mini",
+                "PromptVersion": "v1",
+                "PricingVersion": "2026-12",
+                "ParentRunID": "run-B",
+                "ForkedFromCheckpointID": "ckpt-B-tool",
+                "OutputPayload": {"ticket_id": "T-1", "order_id": 9007199254740993},
+            },
+            "events": [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"}],
+            "spans": [
+                {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+                {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216, "Attributes": {"cost_status": "unknown_pricing"}},
+            ],
+        }
+        b_sample = sample_from_record(child_export, version)
+        c_sample = sample_from_record(grandchild_export, version)
+        rep = run_comparison(version, [c0], [b_sample], [c_sample], comparison_mode="fork_aligned")
+        self.assertEqual(rep.delta_total_cost_micros, 0)
+        self.assertEqual(rep.delta_total_tokens, 0)
+        self.assertEqual(rep.effective_total_cost_micros, 570)
+        self.assertEqual(rep.effective_total_tokens, 700)
+        self.assertEqual(rep.pricing_status, "partial_unknown_pricing")
 
 
 if __name__ == "__main__":

@@ -7,29 +7,61 @@ from .models import RunTraceSample
 from .runner import load_dataset, run_comparison
 
 
-def _load_samples(path: str, dataset_version: str) -> list[RunTraceSample]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    return [
-        RunTraceSample(
-            case_id=item["case_id"],
-            dataset_version=item.get("dataset_version", dataset_version),
-            run_id=item["run_id"],
-            status=item["status"],
-            model_id=item.get("model_id", ""),
-            prompt_version=item.get("prompt_version", ""),
-            pricing_version=item.get("pricing_version", ""),
-            output=item.get("output", {}),
-            events=item.get("events", []),
-            spans=item.get("spans", []),
-            forked_from_checkpoint_id=item.get("forked_from_checkpoint_id", ""),
-            parent_run_id=item.get("parent_run_id", ""),
-            prefix_duration_ms=int(item.get("prefix_duration_ms", 0)),
-            prefix_input_tokens=int(item.get("prefix_input_tokens", 0)),
-            prefix_output_tokens=int(item.get("prefix_output_tokens", 0)),
-            prefix_cost_micros=int(item.get("prefix_cost_micros", 0)),
+def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str = "") -> RunTraceSample:
+    """Converts either a flat sample dict or a raw /v1/runs/{id}/eval-export JSON payload into RunTraceSample."""
+    if "run" in item and isinstance(item["run"], dict):
+        run = item["run"]
+        anc = item.get("ancestor_prefix") or {}
+        return RunTraceSample(
+            case_id=str(item.get("case_id") or fallback_case_id),
+            dataset_version=str(item.get("dataset_version", dataset_version)),
+            run_id=str(run["ID"]),
+            status=str(run["Status"]),
+            model_id=str(run.get("ModelID", "")),
+            prompt_version=str(run.get("PromptVersion", "")),
+            pricing_version=str(run.get("PricingVersion", "")),
+            output=run.get("OutputPayload") or {},
+            events=item.get("events") or [],
+            spans=item.get("spans") or [],
+            forked_from_checkpoint_id=str(run.get("ForkedFromCheckpointID", "")),
+            parent_run_id=str(run.get("ParentRunID", "")),
+            ancestor_prefix_duration_ms=int(anc.get("duration_ms", 0)),
+            ancestor_prefix_input_tokens=int(anc.get("input_tokens", 0)),
+            ancestor_prefix_output_tokens=int(anc.get("output_tokens", 0)),
+            ancestor_prefix_cost_micros=int(anc.get("cost_micros", 0)),
+            checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
         )
-        for item in raw
-    ]
+
+    anc = item.get("ancestor_prefix") or {}
+    return RunTraceSample(
+        case_id=str(item.get("case_id") or fallback_case_id),
+        dataset_version=str(item.get("dataset_version", dataset_version)),
+        run_id=str(item["run_id"]),
+        status=str(item["status"]),
+        model_id=str(item.get("model_id", "")),
+        prompt_version=str(item.get("prompt_version", "")),
+        pricing_version=str(item.get("pricing_version", "")),
+        output=item.get("output") or {},
+        events=item.get("events") or [],
+        spans=item.get("spans") or [],
+        forked_from_checkpoint_id=str(item.get("forked_from_checkpoint_id", "")),
+        parent_run_id=str(item.get("parent_run_id", "")),
+        prefix_duration_ms=int(item.get("prefix_duration_ms", 0)),
+        prefix_input_tokens=int(item.get("prefix_input_tokens", 0)),
+        prefix_output_tokens=int(item.get("prefix_output_tokens", 0)),
+        prefix_cost_micros=int(item.get("prefix_cost_micros", 0)),
+        ancestor_prefix_duration_ms=int(item.get("ancestor_prefix_duration_ms", anc.get("duration_ms", 0))),
+        ancestor_prefix_input_tokens=int(item.get("ancestor_prefix_input_tokens", anc.get("input_tokens", 0))),
+        ancestor_prefix_output_tokens=int(item.get("ancestor_prefix_output_tokens", anc.get("output_tokens", 0))),
+        ancestor_prefix_cost_micros=int(item.get("ancestor_prefix_cost_micros", anc.get("cost_micros", 0))),
+        checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
+    )
+
+
+def _load_samples(path: str, dataset_version: str, default_case_id: str = "") -> list[RunTraceSample]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = [raw] if isinstance(raw, dict) else raw
+    return [sample_from_record(item, dataset_version, default_case_id) for item in items]
 
 
 def main() -> None:
@@ -46,8 +78,9 @@ def main() -> None:
     args = parser.parse_args()
 
     dataset_version, cases = load_dataset(args.dataset)
-    base_samples = _load_samples(args.base_samples, dataset_version)
-    cmp_samples = _load_samples(args.compare_samples, dataset_version)
+    default_cid = cases[0].case_id if len(cases) == 1 else ""
+    base_samples = _load_samples(args.base_samples, dataset_version, default_cid)
+    cmp_samples = _load_samples(args.compare_samples, dataset_version, default_cid)
 
     report = run_comparison(
         dataset_version=dataset_version,
