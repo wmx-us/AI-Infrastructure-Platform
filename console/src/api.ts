@@ -1,5 +1,6 @@
 import type {
   AuthContext,
+  EvalReportRecord,
   ForkPreviewResult,
   ForkSideEffectMode,
   Run,
@@ -102,4 +103,9 @@ export function diffRuns(
     `/v1/runs/${encodeURIComponent(baseRunId)}/diff?compare_to=${encodeURIComponent(compareRunId)}`,
     auth
   );
+}
+
+export async function listEvalReports(auth: AuthContext): Promise<EvalReportRecord[]> {
+  const data = await request<{ reports: EvalReportRecord[] | null }>('/v1/eval-reports', auth);
+  return data.reports ?? [];
 }

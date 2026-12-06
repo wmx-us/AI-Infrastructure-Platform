@@ -133,3 +133,28 @@ export interface RunDiffResult {
   effective_total: SpanTotals;
   delta_post_fork: SpanTotals;
 }
+
+export interface EvalReportRecord {
+  ID: string;
+  TenantID: string;
+  DatasetVersion: string;
+  ComparisonMode: 'fork_aligned' | 'full_run_paired';
+  BaseLabel: string;
+  CompareLabel: string;
+  BaseModelID: string;
+  CompareModelID: string;
+  BasePromptVer: string;
+  ComparePromptVer: string;
+  PricingVersion: string;
+  CaseCount: number;
+  BaseAccuracy: number;
+  CompareAccuracy: number;
+  SummaryPayload: {
+    delta_accuracy?: number;
+    delta_avg_duration_ms?: number;
+    delta_total_tokens?: number;
+    delta_total_cost_micros?: number;
+    effective_total_cost_micros?: number;
+  };
+  CreatedAt: string;
+}

@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listRuns } from './api';
+import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listEvalReports, listRuns } from './api';
 import type {
   AuthContext,
   CheckpointRecord,
+  EvalReportRecord,
   ForkPreviewResult,
   ForkSideEffectMode,
   Role,
@@ -20,8 +21,9 @@ export default function App() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [detail, setDetail] = useState<RunDetailResponse | null>(null);
-  const [activeTab, setActiveTab] = useState<'timeline' | 'events' | 'checkpoints' | 'diff'>('timeline');
+  const [activeTab, setActiveTab] = useState<'timeline' | 'events' | 'checkpoints' | 'diff' | 'eval'>('timeline');
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [evalReports, setEvalReports] = useState<EvalReportRecord[]>([]);
 
   // Fork modal state
   const [forkTargetCkpt, setForkTargetCkpt] = useState<CheckpointRecord | null>(null);
@@ -40,8 +42,9 @@ export default function App() {
   async function refreshRuns(preferredId?: string) {
     try {
       setErrorMsg('');
-      const list = await listRuns(auth);
+      const [list, reports] = await Promise.all([listRuns(auth), listEvalReports(auth).catch(() => [])]);
       setRuns(list);
+      setEvalReports(reports);
       const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
       setSelectedId(nextId);
     } catch (err) {
@@ -246,6 +249,12 @@ export default function App() {
                 >
                   Version Diff
                 </button>
+                <button
+                  className={activeTab === 'eval' ? '' : 'secondary'}
+                  onClick={() => setActiveTab('eval')}
+                >
+                  Eval Reports ({evalReports.length})
+                </button>
               </div>
 
               {activeTab === 'timeline' && (
@@ -445,6 +454,57 @@ export default function App() {
                         </tbody>
                       </table>
                     </div>
+                  )}
+                </section>
+              )}
+
+              {activeTab === 'eval' && (
+                <section className="card">
+                  {evalReports.length === 0 ? (
+                    <div className="muted">
+                      暂无评测报告。运行 <span className="mono">eval/</span> Python 评测流水线并{' '}
+                      <span className="mono">--publish-url</span> 上报后即可在此展示。
+                    </div>
+                  ) : (
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Dataset / Mode</th>
+                          <th>Versions (Base → Compare)</th>
+                          <th>Cases</th>
+                          <th>Accuracy (Δ)</th>
+                          <th>Cost Δ / Effective (μ$)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {evalReports.map((rep) => (
+                          <tr key={rep.ID}>
+                            <td>
+                              <div className="mono">{rep.DatasetVersion}</div>
+                              <span className="badge">{rep.ComparisonMode}</span>
+                            </td>
+                            <td className="mono">
+                              {rep.BaseModelID || rep.BaseLabel} ({rep.BasePromptVer || '-'}) →{' '}
+                              {rep.CompareModelID || rep.CompareLabel} ({rep.ComparePromptVer || '-'})
+                              <div className="muted">pricing: {rep.PricingVersion || '-'}</div>
+                            </td>
+                            <td className="mono">{rep.CaseCount}</td>
+                            <td className="mono">
+                              {(rep.BaseAccuracy * 100).toFixed(1)}% → {(rep.CompareAccuracy * 100).toFixed(1)}%
+                              <div className="muted">
+                                Δ {((rep.SummaryPayload?.delta_accuracy ?? rep.CompareAccuracy - rep.BaseAccuracy) * 100).toFixed(1)}%
+                              </div>
+                            </td>
+                            <td className="mono">
+                              Δ {rep.SummaryPayload?.delta_total_cost_micros ?? 0}
+                              <div className="muted">
+                                eff: {rep.SummaryPayload?.effective_total_cost_micros ?? 0}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   )}
                 </section>
               )}
