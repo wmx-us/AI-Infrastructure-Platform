@@ -34,13 +34,13 @@
 # 1. 单元测试与故障注入组合测试
 go test -v -race ./...
 
-# 2. PostgreSQL 16 集成测试（需先启动 deploy/docker-compose.yml 中的 postgres）
+# 2. PostgreSQL 16 集成测试（每个用例自动创建并清理独立临时库，不会修改或清空日常开发库数据）
 DATABASE_URL="postgres://ai_infra:ai_infra_dev@localhost:5432/ai_infra?sslmode=disable" \
   go test -tags=integration -count=1 -v -race ./...
 
-# 3. CLI 入口运行
+# 3. CLI 入口运行（演示 Worker 默认只领取 --task-types demo_echo，不会误消费业务任务）
 go run ./cmd/runtime migrate --dir migrations
-go run ./cmd/runtime enqueue --tenant demo --idempotency-key demo-1 --input '{"issue":"test"}'
-go run ./cmd/runtime worker --once --prefix cli-worker
+go run ./cmd/runtime enqueue --tenant demo --task-type demo_echo --idempotency-key demo-1 --input '{"issue":"test","order_id":9007199254740993}'
+go run ./cmd/runtime worker --once --prefix cli-worker --task-types demo_echo
 go run ./cmd/runtime inspect --run-id <RUN_ID>
 ```
