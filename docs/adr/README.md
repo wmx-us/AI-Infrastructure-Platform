@@ -12,3 +12,4 @@
 | [ADR-0006](0006-pgx-driver-wiring-and-runtime-cli.md) | 接入 pgx/v5 PostgreSQL 驱动与 runtime CLI 入口 | Accepted | Phase 1 / Weeks 1–4 |
 | [ADR-0007](0007-isolated-pg-tests-incremental-migrations-and-concurrency-fixes.md) | 隔离测试库、增量版本迁移、并发认领与 JSON 精度修复 | Accepted | Phase 1 / Weeks 1–4 |
 | [ADR-0008](0008-phase2-observability-rbac-and-time-travel-fork.md) | Phase 2 OTel GenAI 追踪、RBAC 权限边界与 Time-Travel Fork 契约 | Accepted | Phase 2 / Weeks 5–8 |
+| [ADR-0009](0009-phase3-fault-injection-gateway-and-eval-pipeline.md) | Phase 3 全量故障注入验收、LLM 网关退避与 Python 自动化评测闭环 | Accepted | Phase 3 / Weeks 9–12 |
