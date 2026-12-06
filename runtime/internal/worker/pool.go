@@ -18,13 +18,14 @@ import (
 // ErrLeaseLost.
 type RunHandler func(ctx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error
 
-// Config configures worker concurrency, polling, and lease heartbeat timings.
+// Config configures worker concurrency, polling, task routing, and lease heartbeat timings.
 type Config struct {
 	WorkerPrefix  string
 	Concurrency   int
 	LeaseTTL      time.Duration
 	RenewInterval time.Duration
 	PollInterval  time.Duration
+	TaskTypes     []string
 }
 
 // DefaultConfig returns sensible production defaults for the worker pool.
@@ -89,7 +90,7 @@ func (p *Pool) Run(ctx context.Context) error {
 // A per-lease execution context is created and immediately cancelled if lease renewal
 // detects ownership loss.
 func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
-	acq, err := p.store.AcquireOrTakeoverLease(ctx, workerID, p.cfg.LeaseTTL)
+	acq, err := p.store.AcquireOrTakeoverLease(ctx, workerID, p.cfg.LeaseTTL, p.cfg.TaskTypes...)
 	if errors.Is(err, domain.ErrNoRunnableWork) {
 		return false, nil
 	}

@@ -1,13 +1,15 @@
-// Package recovery implements atomic tool-call claiming and unified crash-takeover
-// decision logic per ADR-0003 and ADR-0005.
+// Package recovery implements atomic tool-call claiming, in-flight concurrent
+// coordination, and unified crash-takeover decision logic per ADR-0003, ADR-0005, and ADR-0007.
 package recovery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
@@ -60,11 +62,12 @@ type ToolDriver interface {
 	Lookup(ctx context.Context, req ToolRequest) LookupOutcome
 }
 
-// Config configures retry/reconciliation deadlines and sleep behavior.
+// Config configures retry/reconciliation deadlines, in-flight waits, and sleep behavior.
 type Config struct {
 	RetryPolicy         retry.Policy
 	ReconcileMaxChecks  int
 	ReconcilePollPolicy retry.Policy
+	InFlightWaitTimeout time.Duration
 	LeaseTTL            time.Duration
 	Sleep               func(context.Context, time.Duration) error
 	RNG                 *rand.Rand
@@ -76,15 +79,28 @@ func DefaultConfig() Config {
 		RetryPolicy:         retry.DefaultPolicy(),
 		ReconcileMaxChecks:  4,
 		ReconcilePollPolicy: retry.DefaultPolicy(),
+		InFlightWaitTimeout: 5 * time.Second,
 		LeaseTTL:            30 * time.Second,
 		Sleep:               sleepWithContext,
 	}
 }
 
-// Executor coordinates atomic tool claiming and unified 3-way recovery.
+type flightKey struct {
+	runID          string
+	idempotencyKey string
+	fencingToken   int64
+}
+
+type flightState struct {
+	done chan struct{}
+}
+
+// Executor coordinates atomic tool claiming, in-flight waiting, and unified 3-way recovery.
 type Executor struct {
-	store store.RunStore
-	cfg   Config
+	store    store.RunStore
+	cfg      Config
+	mu       sync.Mutex
+	inFlight map[flightKey]*flightState
 }
 
 // NewExecutor creates a unified tool recovery executor.
@@ -101,11 +117,38 @@ func NewExecutor(s store.RunStore, cfg Config) *Executor {
 	if cfg.ReconcilePollPolicy.MaxAttempts <= 0 {
 		cfg.ReconcilePollPolicy = retry.DefaultPolicy()
 	}
-	return &Executor{store: s, cfg: cfg}
+	if cfg.InFlightWaitTimeout <= 0 {
+		cfg.InFlightWaitTimeout = 5 * time.Second
+	}
+	return &Executor{
+		store:    s,
+		cfg:      cfg,
+		inFlight: make(map[flightKey]*flightState),
+	}
 }
 
-// ExecuteOrRecover atomically claims or loads a tool call from the store and drives
-// execution or unified 3-way recovery.
+func (e *Executor) startFlight(k flightKey) func() {
+	e.mu.Lock()
+	fs := &flightState{done: make(chan struct{})}
+	e.inFlight[k] = fs
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		delete(e.inFlight, k)
+		close(fs.done)
+		e.mu.Unlock()
+	}
+}
+
+func (e *Executor) getFlight(k flightKey) *flightState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.inFlight[k]
+}
+
+// ExecuteOrRecover atomically claims or loads a tool call from the store.
+// Overlapping concurrent calls under the same active lease wait for the in-flight execution
+// rather than entering crash-takeover recovery prematurely.
 func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -119,8 +162,7 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		"args":      req.Args,
 		"auth_ref":  req.AuthRef,
 	})
-
-	claim, err := e.store.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+	claimReq := store.ClaimToolCallRequest{
 		RunID:          req.RunID,
 		WorkerID:       req.WorkerID,
 		FencingToken:   req.FencingToken,
@@ -130,7 +172,9 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		IdempotencyKey: req.IdempotencyKey,
 		Payload:        claimPayload,
 		LeaseTTL:       e.cfg.LeaseTTL,
-	})
+	}
+
+	claim, err := e.store.ClaimOrLoadToolCall(ctx, claimReq)
 	if err != nil {
 		return nil, err
 	}
@@ -140,10 +184,20 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		return claim.Receipt, nil
 
 	case store.ToolClaimAlreadyStarted:
-		// Always recover using the persisted tool_call_started intent rather than caller overrides.
+		if claim.StartedEvent != nil && claim.StartedEvent.FencingToken == req.FencingToken {
+			return e.waitForSameLeaseCompletion(ctx, req, claimReq)
+		}
+		// True lease takeover (StartedEvent.FencingToken < req.FencingToken): restore persisted intent and recover.
 		req = restoreRequestFromStartedEvent(req, claim.StartedEvent)
 
 	case store.ToolClaimAcquired:
+		finishFlight := e.startFlight(flightKey{
+			runID:          req.RunID,
+			idempotencyKey: req.IdempotencyKey,
+			fencingToken:   req.FencingToken,
+		})
+		defer finishFlight()
+
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -156,8 +210,6 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		}
 	}
 
-	// Unified 3-way capability decision applies identically to both in-worker ambiguous failures
-	// and post-takeover already-started tool calls.
 	switch req.Capability {
 	case domain.ToolCapabilityIdempotent:
 		return e.recoverIdempotent(ctx, req, driver)
@@ -167,6 +219,56 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		return nil, e.enterNeedsReconciliation(ctx, req, "opaque tool outcome unknown; automatic retry forbidden")
 	default:
 		return nil, e.enterNeedsReconciliation(ctx, req, fmt.Sprintf("unknown tool capability %q", req.Capability))
+	}
+}
+
+func (e *Executor) waitForSameLeaseCompletion(
+	ctx context.Context,
+	req ToolRequest,
+	claimReq store.ClaimToolCallRequest,
+) (map[string]any, error) {
+	fk := flightKey{
+		runID:          req.RunID,
+		idempotencyKey: req.IdempotencyKey,
+		fencingToken:   req.FencingToken,
+	}
+	if fs := e.getFlight(fk); fs != nil {
+		select {
+		case <-fs.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		recheck, err := e.store.ClaimOrLoadToolCall(ctx, claimReq)
+		if err != nil {
+			return nil, err
+		}
+		if recheck.Status == store.ToolClaimCompleted {
+			return recheck.Receipt, nil
+		}
+		return nil, domain.ErrToolInFlight
+	}
+
+	// Cross-executor or out-of-band same-lease call: poll briefly until completion or timeout.
+	deadline := time.NewTimer(e.cfg.InFlightWaitTimeout)
+	defer deadline.Stop()
+	for attempt := 0; ; attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, domain.ErrToolInFlight
+		default:
+		}
+		if err := e.cfg.Sleep(ctx, 10*time.Millisecond); err != nil {
+			return nil, err
+		}
+		recheck, err := e.store.ClaimOrLoadToolCall(ctx, claimReq)
+		if err != nil {
+			return nil, err
+		}
+		if recheck.Status == store.ToolClaimCompleted {
+			return recheck.Receipt, nil
+		}
 	}
 }
 
@@ -248,7 +350,6 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 			return nil, err
 		}
 		lookup := driver.Lookup(ctx, req)
-		// Any lookup error forces unknown outcome; never trust Status when Err != nil.
 		if lookup.Err == nil {
 			switch lookup.Status {
 			case LookupStatusConfirmedApplied:
@@ -380,7 +481,9 @@ func restoreRequestFromStartedEvent(req ToolRequest, started *domain.Event) Tool
 		Args     map[string]any `json:"args"`
 		AuthRef  string         `json:"auth_ref"`
 	}
-	if err := json.Unmarshal(started.Payload, &meta); err == nil {
+	dec := json.NewDecoder(bytes.NewReader(started.Payload))
+	dec.UseNumber()
+	if err := dec.Decode(&meta); err == nil {
 		if meta.ToolName != "" {
 			req.ToolName = meta.ToolName
 		}

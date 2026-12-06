@@ -63,6 +63,10 @@ var (
 	ErrNotFound = errors.New("resource not found")
 	// ErrNeedsReconciliation indicates an ambiguous side-effect requires manual/async reconciliation.
 	ErrNeedsReconciliation = errors.New("step requires external reconciliation")
+	// ErrInvalidJSON indicates malformed JSON or unexpected top-level JSON structure at the persistence boundary.
+	ErrInvalidJSON = errors.New("invalid JSON payload")
+	// ErrToolInFlight indicates the same tool operation is currently executing under the same valid lease.
+	ErrToolInFlight = errors.New("tool call already in flight under current lease")
 )
 
 // Run represents a row in the runs table.
@@ -71,6 +75,7 @@ type Run struct {
 	TenantID               string
 	ThreadID               string
 	TraceID                string
+	TaskType               string
 	IdempotencyKey         string
 	Status                 RunStatus
 	LeaseOwner             string

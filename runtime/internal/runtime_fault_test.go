@@ -51,11 +51,15 @@ type simulatedTicketService struct {
 	emptyLookups    int
 	lookupErr       error
 	forceLookupStat recovery.LookupStatus
+	onExecute       func()
 }
 
 func (s *simulatedTicketService) Execute(ctx context.Context, req recovery.ToolRequest) recovery.ToolOutcome {
 	if ctx.Err() != nil {
 		return recovery.ToolOutcome{Ambiguous: true, Err: ctx.Err()}
+	}
+	if s.onExecute != nil {
+		s.onExecute()
 	}
 
 	s.mu.Lock()
@@ -248,13 +252,21 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 	}
 }
 
-func TestToolClaim_ConcurrentOrDuplicateCallsExecuteOnce(t *testing.T) {
+func TestToolClaim_OverlappingConcurrentOpaqueCallsExecuteOnce(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New(nil)
 	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
 	acq, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 30*time.Second)
 
-	svc := &simulatedTicketService{ticketsByIdem: make(map[string]string)}
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	svc := &simulatedTicketService{
+		ticketsByIdem: make(map[string]string),
+		onExecute: func() {
+			close(execStarted)
+			<-releaseExec
+		},
+	}
 	exec := recovery.NewExecutor(st, recovery.DefaultConfig())
 
 	req := recovery.ToolRequest{
@@ -262,33 +274,185 @@ func TestToolClaim_ConcurrentOrDuplicateCallsExecuteOnce(t *testing.T) {
 		WorkerID:       "worker-1",
 		FencingToken:   acq.FencingToken,
 		StepName:       "create_ticket",
-		ToolName:       "legacy_ticket_api",
-		Capability:     domain.ToolCapabilityQueryable,
-		IdempotencyKey: "shared-op-key",
+		ToolName:       "opaque_ticket_api",
+		Capability:     domain.ToolCapabilityOpaque,
+		IdempotencyKey: "shared-opaque-op",
 	}
 
-	r1, err := exec.ExecuteOrRecover(ctx, req, svc)
-	if err != nil {
-		t.Fatalf("first call failed: %v", err)
+	type result struct {
+		receipt map[string]any
+		err     error
 	}
-	// Second call sharing same operation key must reuse persisted receipt without calling driver.Execute.
-	r2, err := exec.ExecuteOrRecover(ctx, req, svc)
-	if err != nil {
-		t.Fatalf("second call failed: %v", err)
+	ch1 := make(chan result, 1)
+	ch2 := make(chan result, 1)
+
+	go func() {
+		r, err := exec.ExecuteOrRecover(ctx, req, svc)
+		ch1 <- result{receipt: r, err: err}
+	}()
+
+	<-execStarted
+	// Start overlapping second call while first call is actively executing inside driver.Execute.
+	go func() {
+		r, err := exec.ExecuteOrRecover(ctx, req, svc)
+		ch2 <- result{receipt: r, err: err}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseExec)
+
+	res1 := <-ch1
+	res2 := <-ch2
+	if res1.err != nil || res2.err != nil {
+		t.Fatalf("overlapping opaque calls failed: err1=%v err2=%v", res1.err, res2.err)
+	}
+	if res1.receipt["ticket_id"] != "TKT-NON-IDEM" || res2.receipt["ticket_id"] != "TKT-NON-IDEM" {
+		t.Fatalf("unexpected receipts: r1=%v r2=%v", res1.receipt, res2.receipt)
 	}
 
-	if r1["ticket_id"] != "TKT-NON-IDEM" || r2["ticket_id"] != "TKT-NON-IDEM" {
-		t.Fatalf("unexpected receipts: r1=%v r2=%v", r1, r2)
+	done := domain.RunStatusCompleted
+	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "worker-1",
+		FencingToken: acq.FencingToken,
+		NextStatus:   &done,
+		Events:       []store.NewEvent{{EventType: domain.EventRunCompleted, StepName: "finish"}},
+	}); err != nil {
+		t.Fatalf("complete run failed: %v", err)
 	}
+
 	if svc.createdCount != 1 || svc.executeCalls != 1 {
-		t.Fatalf("expected downstream execute once, got created=%d executeCalls=%d", svc.createdCount, svc.executeCalls)
+		t.Fatalf("expected single downstream execution, got created=%d executeCalls=%d", svc.createdCount, svc.executeCalls)
+	}
+	finalRun, _ := st.GetRun(ctx, run.ID)
+	if finalRun.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected RunStatusCompleted, got %s", finalRun.Status)
 	}
 	evs, _ := st.ListEvents(ctx, run.ID)
-	if countEventType(evs, domain.EventToolCallStarted) != 1 {
-		t.Fatalf("expected 1 tool_call_started, got %d", countEventType(evs, domain.EventToolCallStarted))
+	if countEventType(evs, domain.EventToolCallStarted) != 1 || countEventType(evs, domain.EventToolCallCompleted) != 1 {
+		t.Fatalf("expected 1 started and 1 completed event, got started=%d completed=%d",
+			countEventType(evs, domain.EventToolCallStarted), countEventType(evs, domain.EventToolCallCompleted))
 	}
-	if countEventType(evs, domain.EventToolCallCompleted) != 1 {
-		t.Fatalf("expected 1 tool_call_completed, got %d", countEventType(evs, domain.EventToolCallCompleted))
+}
+
+func TestWorkerPool_TaskTypeRoutingIsolatesBusinessRuns(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+
+	bizRun, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th-biz", TraceID: "tr-biz", TaskType: "ticket_agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoRun, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th-demo", TraceID: "tr-demo", TaskType: "demo_echo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
+		done := domain.RunStatusCompleted
+		_, commitErr := s.CommitTransaction(execCtx, store.CommitRequest{
+			RunID:        acq.Run.ID,
+			WorkerID:     workerID,
+			FencingToken: acq.FencingToken,
+			NextStatus:   &done,
+			Events:       []store.NewEvent{{EventType: domain.EventRunCompleted, StepName: "done"}},
+		})
+		return commitErr
+	}, worker.Config{
+		LeaseTTL:  5 * time.Second,
+		TaskTypes: []string{"demo_echo"},
+	})
+
+	worked, err := pool.StepOnce(ctx, "demo-worker")
+	if err != nil || !worked {
+		t.Fatalf("expected demo worker to claim demo run: worked=%v err=%v", worked, err)
+	}
+	workedAgain, err := pool.StepOnce(ctx, "demo-worker")
+	if err != nil || workedAgain {
+		t.Fatalf("demo worker must NOT claim business run: worked=%v err=%v", workedAgain, err)
+	}
+
+	gotDemo, _ := st.GetRun(ctx, demoRun.ID)
+	gotBiz, _ := st.GetRun(ctx, bizRun.ID)
+	if gotDemo.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected demo run completed, got %s", gotDemo.Status)
+	}
+	if gotBiz.Status != domain.RunStatusQueued {
+		t.Fatalf("expected business run to remain queued, got %s", gotBiz.Status)
+	}
+}
+
+func TestSanitization_Preserves64BitIntegersAndRejectsMalformedJSON(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+
+	if _, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th1", TraceID: "tr1",
+		InputPayload: json.RawMessage(`{"order_id":9007199254740993`), // malformed JSON
+	}); !errors.Is(err, domain.ErrInvalidJSON) {
+		t.Fatalf("expected ErrInvalidJSON on malformed input_payload, got %v", err)
+	}
+
+	run, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th1", TraceID: "tr1",
+		InputPayload: json.RawMessage(`{"order_id":9007199254740993,"api_key":"secret"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(run.InputPayload), "9007199254740993") {
+		t.Fatalf("64-bit integer precision lost in InputPayload: %s", run.InputPayload)
+	}
+
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 30*time.Second)
+
+	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "worker-1",
+		FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{
+			StepName:      "bad",
+			StateSnapshot: json.RawMessage(`not-json`),
+		},
+	}); !errors.Is(err, domain.ErrInvalidJSON) {
+		t.Fatalf("expected ErrInvalidJSON on malformed checkpoint snapshot, got %v", err)
+	}
+
+	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "worker-1",
+		FencingToken: acq.FencingToken,
+		Checkpoint: &store.NewCheckpoint{
+			StepName:      "step1",
+			StateSnapshot: json.RawMessage(`{"order_id":9007199254740993,"token":"raw-secret"}`),
+			PendingWrites: json.RawMessage(`[{"order_id":9007199254740993,"secret":"s"}]`),
+		},
+		Events: []store.NewEvent{
+			{
+				EventType:      domain.EventToolCallCompleted,
+				StepName:       "step1",
+				IdempotencyKey: "k-big",
+				ToolCapability: domain.ToolCapabilityIdempotent,
+				Payload:        json.RawMessage(`{"tool_name":"t","receipt":{"order_id":9007199254740993}}`),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	evs, _ := st.ListEvents(ctx, run.ID)
+	ckpts, _ := st.ListCheckpoints(ctx, run.ID)
+	lastEv := evs[len(evs)-1]
+	if !strings.Contains(string(lastEv.Payload), "9007199254740993") {
+		t.Fatalf("64-bit integer precision lost in event payload: %s", lastEv.Payload)
+	}
+	if !strings.Contains(string(ckpts[0].StateSnapshot), "9007199254740993") ||
+		!strings.Contains(string(ckpts[0].PendingWrites), "9007199254740993") {
+		t.Fatalf("64-bit integer precision lost in checkpoint: snap=%s pw=%s", ckpts[0].StateSnapshot, ckpts[0].PendingWrites)
 	}
 }
 

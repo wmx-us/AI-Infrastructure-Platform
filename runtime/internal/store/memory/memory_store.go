@@ -48,6 +48,16 @@ func (s *Store) nextID(prefix string) string {
 }
 
 func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Run, bool, error) {
+	sanitizedInput, err := domain.SanitizeJSONObject(in.InputPayload)
+	if err != nil {
+		return domain.Run{}, false, fmt.Errorf("input_payload: %w", err)
+	}
+
+	taskType := in.TaskType
+	if taskType == "" {
+		taskType = "default"
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -60,13 +70,13 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 
 	now := s.now()
 	runID := s.nextID("run")
-	sanitizedInput := domain.SanitizeJSONObject(in.InputPayload)
 
 	run := domain.Run{
 		ID:                     runID,
 		TenantID:               in.TenantID,
 		ThreadID:               in.ThreadID,
 		TraceID:                in.TraceID,
+		TaskType:               taskType,
 		IdempotencyKey:         in.IdempotencyKey,
 		Status:                 domain.RunStatusQueued,
 		FencingToken:           0,
@@ -101,13 +111,26 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 	return cloneRun(run), true, nil
 }
 
-func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, leaseTTL time.Duration) (*store.LeaseAcquisition, error) {
+func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, leaseTTL time.Duration, taskTypes ...string) (*store.LeaseAcquisition, error) {
+	var allowedTypes map[string]struct{}
+	if len(taskTypes) > 0 {
+		allowedTypes = make(map[string]struct{}, len(taskTypes))
+		for _, tt := range taskTypes {
+			allowedTypes[tt] = struct{}{}
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
 	for _, runID := range s.runOrder {
 		run := s.runs[runID]
+		if allowedTypes != nil {
+			if _, ok := allowedTypes[run.TaskType]; !ok {
+				continue
+			}
+		}
 		eligible := run.Status == domain.RunStatusQueued ||
 			(run.Status == domain.RunStatusRunning && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.Before(now))
 		if !eligible {
@@ -115,10 +138,6 @@ func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, lease
 		}
 
 		expectedToken := run.FencingToken
-		if run.FencingToken != expectedToken {
-			continue
-		}
-
 		expiresAt := now.Add(leaseTTL)
 		run.LeaseOwner = workerID
 		run.LeaseExpiresAt = &expiresAt
@@ -128,6 +147,10 @@ func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, lease
 		run.UpdatedAt = now
 		s.runs[runID] = run
 
+		payload, _ := domain.SanitizeEventPayload(
+			domain.EventLeaseAcquired,
+			domain.RedactPayload(map[string]any{"lease_expires_at": expiresAt.UTC().Format(time.RFC3339Nano)}),
+		)
 		ev := domain.Event{
 			ID:           s.seqGen.Add(1),
 			RunID:        runID,
@@ -135,11 +158,8 @@ func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, lease
 			EventType:    domain.EventLeaseAcquired,
 			WorkerID:     workerID,
 			FencingToken: run.FencingToken,
-			Payload: domain.SanitizeEventPayload(
-				domain.EventLeaseAcquired,
-				domain.RedactPayload(map[string]any{"lease_expires_at": expiresAt.UTC().Format(time.RFC3339Nano)}),
-			),
-			CreatedAt: now,
+			Payload:      payload,
+			CreatedAt:    now,
 		}
 		s.events[runID] = append(s.events[runID], ev)
 
@@ -188,6 +208,10 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 	if req.IdempotencyKey == "" {
 		return nil, errors.New("tool claim requires non-empty idempotency_key")
 	}
+	sanitizedPayload, err := domain.SanitizeEventPayload(domain.EventToolCallStarted, req.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("tool_call_started payload: %w", err)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,7 +254,6 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 
 	now := s.now()
 	nextSeq := run.LastEventSeq + 1
-	sanitizedPayload := domain.SanitizeEventPayload(domain.EventToolCallStarted, req.Payload)
 	ev := domain.Event{
 		ID:             s.seqGen.Add(1),
 		RunID:          req.RunID,
@@ -262,6 +285,38 @@ func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRe
 }
 
 func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*store.CommitResult, error) {
+	// Sanitize and validate all payloads before entering commit lock.
+	sanitizedPayloads := make([]json.RawMessage, len(req.Events))
+	for i, evIn := range req.Events {
+		p, err := domain.SanitizeEventPayload(evIn.EventType, evIn.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("event[%d] payload: %w", i, err)
+		}
+		sanitizedPayloads[i] = p
+	}
+
+	var sanitizedSnap, sanitizedPW json.RawMessage
+	if req.Checkpoint != nil {
+		var err error
+		sanitizedSnap, err = domain.SanitizeJSONObject(req.Checkpoint.StateSnapshot)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint state_snapshot: %w", err)
+		}
+		sanitizedPW, err = domain.SanitizePendingWrites(req.Checkpoint.PendingWrites)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint pending_writes: %w", err)
+		}
+	}
+
+	var sanitizedOut json.RawMessage
+	if len(req.OutputPayload) > 0 {
+		var err error
+		sanitizedOut, err = domain.SanitizeJSONObject(req.OutputPayload)
+		if err != nil {
+			return nil, fmt.Errorf("output_payload: %w", err)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -277,8 +332,7 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 	now := s.now()
 	nextSeq := run.LastEventSeq
 	appended := make([]domain.Event, 0, len(req.Events))
-	for _, evIn := range req.Events {
-		// Enforce unique tool_call_started / tool_call_completed per (run_id, idempotency_key) matching migration 0002.
+	for i, evIn := range req.Events {
 		if evIn.IdempotencyKey != "" && (evIn.EventType == domain.EventToolCallStarted || evIn.EventType == domain.EventToolCallCompleted) {
 			if hasToolEvent(s.events[req.RunID], evIn.IdempotencyKey, evIn.EventType) || hasToolEvent(appended, evIn.IdempotencyKey, evIn.EventType) {
 				return nil, fmt.Errorf("duplicate %s for idempotency_key %q", evIn.EventType, evIn.IdempotencyKey)
@@ -296,7 +350,7 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 			FencingToken:   req.FencingToken,
 			IdempotencyKey: evIn.IdempotencyKey,
 			ToolCapability: evIn.ToolCapability,
-			Payload:        domain.SanitizeEventPayload(evIn.EventType, evIn.Payload),
+			Payload:        sanitizedPayloads[i],
 			CreatedAt:      now,
 		}
 		appended = append(appended, ev)
@@ -314,8 +368,8 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 			ThreadID:           run.ThreadID,
 			StepName:           req.Checkpoint.StepName,
 			CoveredEventSeq:    nextSeq,
-			StateSnapshot:      domain.SanitizeJSONObject(req.Checkpoint.StateSnapshot),
-			PendingWrites:      domain.SanitizePendingWrites(req.Checkpoint.PendingWrites),
+			StateSnapshot:      sanitizedSnap,
+			PendingWrites:      sanitizedPW,
 			ParentCheckpointID: req.Checkpoint.ParentCheckpointID,
 			CreatedAt:          now,
 		}
@@ -338,8 +392,8 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 		exp := now.Add(req.LeaseTTL)
 		run.LeaseExpiresAt = &exp
 	}
-	if len(req.OutputPayload) > 0 {
-		run.OutputPayload = domain.SanitizeJSONObject(req.OutputPayload)
+	if len(sanitizedOut) > 0 {
+		run.OutputPayload = sanitizedOut
 	}
 	if req.ErrorMessage != "" {
 		run.ErrorMessage = domain.SanitizeErrorMessage(req.ErrorMessage)

@@ -1,7 +1,10 @@
 package domain
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -28,10 +31,10 @@ var eventFieldAllowlist = map[EventType]map[string]struct{}{
 }
 
 var (
-	bearerPattern    = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._\-~+/]+=*`)
-	skPattern        = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
-	kvSecretPattern  = regexp.MustCompile(`(?i)\b(api_key|password|secret|token)=([^\s&]+)`)
-	safeTokenKeyList = map[string]struct{}{
+	bearerPattern   = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._\-~+/]+=*`)
+	skPattern       = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
+	kvSecretPattern = regexp.MustCompile(`(?i)\b(api_key|password|secret|token)=([^\s&]+)`)
+	safeTokenKeySet = map[string]struct{}{
 		"fencing_token":   {},
 		"idempotency_key": {},
 		"input_tokens":    {},
@@ -47,15 +50,33 @@ func keySet(keys ...string) map[string]struct{} {
 	return m
 }
 
+// decodeStrictJSON decodes a single JSON value using UseNumber to preserve arbitrary
+// integer precision (avoiding float64 rounding on 64-bit IDs) and rejects trailing data.
+func decodeStrictJSON(raw []byte, target any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(target); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("%w: trailing non-whitespace tokens", ErrInvalidJSON)
+	}
+	return nil
+}
+
 // SanitizeEventPayload enforces the per-event-type field allowlist and recursive secret redaction
-// at the persistence boundary. Disallowed top-level fields are stripped.
-func SanitizeEventPayload(eventType EventType, raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return json.RawMessage(`{}`)
+// at the persistence boundary while preserving exact JSON number precision.
+func SanitizeEventPayload(eventType EventType, raw json.RawMessage) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage(`{}`), nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return json.RawMessage(`{}`)
+	if err := decodeStrictJSON(raw, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("%w: event payload must be a JSON object", ErrInvalidJSON)
 	}
 
 	allowed := eventFieldAllowlist[eventType]
@@ -75,41 +96,49 @@ func SanitizeEventPayload(eventType EventType, raw json.RawMessage) json.RawMess
 
 	encoded, err := json.Marshal(filtered)
 	if err != nil {
-		return json.RawMessage(`{}`)
+		return nil, err
 	}
-	return encoded
+	return encoded, nil
 }
 
-// SanitizeJSONObject recursively redacts sensitive keys and credential patterns inside a JSON object.
-func SanitizeJSONObject(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return json.RawMessage(`{}`)
+// SanitizeJSONObject validates a JSON object and recursively redacts sensitive keys and inline secrets,
+// preserving 64-bit integer precision.
+func SanitizeJSONObject(raw json.RawMessage) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage(`{}`), nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return json.RawMessage(`{}`)
+	if err := decodeStrictJSON(raw, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("%w: expected JSON object", ErrInvalidJSON)
 	}
 	encoded, err := json.Marshal(redactValue(obj))
 	if err != nil {
-		return json.RawMessage(`{}`)
+		return nil, err
 	}
-	return encoded
+	return encoded, nil
 }
 
-// SanitizePendingWrites recursively redacts sensitive keys and credential patterns inside a JSON array.
-func SanitizePendingWrites(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return json.RawMessage(`[]`)
+// SanitizePendingWrites validates a JSON array and recursively redacts sensitive keys and inline secrets,
+// preserving 64-bit integer precision.
+func SanitizePendingWrites(raw json.RawMessage) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage(`[]`), nil
 	}
 	var arr []any
-	if err := json.Unmarshal(raw, &arr); err != nil || arr == nil {
-		return json.RawMessage(`[]`)
+	if err := decodeStrictJSON(raw, &arr); err != nil {
+		return nil, err
+	}
+	if arr == nil {
+		return nil, fmt.Errorf("%w: expected JSON array", ErrInvalidJSON)
 	}
 	encoded, err := json.Marshal(redactValue(arr))
 	if err != nil {
-		return json.RawMessage(`[]`)
+		return nil, err
 	}
-	return encoded
+	return encoded, nil
 }
 
 // SanitizeErrorMessage strips inline credentials (Bearer tokens, sk-* keys, key=secret pairs)
@@ -156,6 +185,8 @@ func redactValue(v any) any {
 		return out
 	case string:
 		return SanitizeErrorMessage(typed)
+	case json.Number:
+		return typed
 	default:
 		return v
 	}
@@ -163,7 +194,7 @@ func redactValue(v any) any {
 
 func isSensitiveKey(key string) bool {
 	lower := strings.ToLower(key)
-	if _, safe := safeTokenKeyList[lower]; safe {
+	if _, safe := safeTokenKeySet[lower]; safe {
 		return false
 	}
 	for _, frag := range sensitiveKeyFragments {

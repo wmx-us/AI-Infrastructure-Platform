@@ -15,6 +15,7 @@ type CreateRunInput struct {
 	TenantID               string
 	ThreadID               string
 	TraceID                string
+	TaskType               string
 	IdempotencyKey         string
 	ParentRunID            string
 	ForkedFromCheckpointID string
@@ -109,7 +110,8 @@ type RunStore interface {
 	CreateRun(ctx context.Context, in CreateRunInput) (domain.Run, bool, error)
 
 	// AcquireOrTakeoverLease atomically claims a queued run or a running run whose lease has expired.
-	AcquireOrTakeoverLease(ctx context.Context, workerID string, leaseTTL time.Duration) (*LeaseAcquisition, error)
+	// If taskTypes is non-empty, only runs matching one of those task_type values are eligible.
+	AcquireOrTakeoverLease(ctx context.Context, workerID string, leaseTTL time.Duration, taskTypes ...string) (*LeaseAcquisition, error)
 
 	// RenewLease extends lease_expires_at only if workerID and fencingToken still own the running run.
 	RenewLease(ctx context.Context, runID, workerID string, fencingToken int64, leaseTTL time.Duration) error
