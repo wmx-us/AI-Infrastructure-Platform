@@ -90,6 +90,8 @@ AI-Infrastructure-Platform/
 - **四大核心方向图谱**：[02-ai-infra-four-pillars.md](docs/02-ai-infra-four-pillars.md)
 - **架构避坑与故障注入标准**：[03-architecture-and-pitfalls.md](docs/03-architecture-and-pitfalls.md)
 - **12 周实战路线图与 Week 1 清单**：[ROADMAP.md](ROADMAP.md)
-- **架构决策记录**：
+- **工程规范与提交约束**：[CONTRIBUTING.md](CONTRIBUTING.md)
+- **架构决策记录索引**：[docs/adr/README.md](docs/adr/README.md)
   - [ADR-0001: 双核心自研 + 开源拼装](docs/adr/0001-dual-core-and-oss-assembly.md)
   - [ADR-0002: 共享不可变事件日志存储](docs/adr/0002-shared-event-log-storage.md)
+  - [ADR-0003: Phase 1 核心表结构、租约状态机与工具恢复契约](docs/adr/0003-phase1-postgres-schema-and-lease-state-machine.md)

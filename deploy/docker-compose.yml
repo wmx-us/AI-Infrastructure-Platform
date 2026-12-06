@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai_infra_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ai_infra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_infra_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_infra}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+      - ../runtime/migrations:/migrations:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ai_infra} -d ${POSTGRES_DB:-ai_infra}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

@@ -10,4 +10,13 @@
 | **AI 网关** | **LiteLLM / New API** | 统一多模型协议、容灾降级与流式代理；由 `runtime/` 通过统一 `TraceID` 透传调用 |
 | **向量与记忆存储** | **Qdrant / pgvector** | 支撑上下文与知识库检索（生产中需注意结合独立授权与多租户隔离策略） |
 
-> 后续可在此目录补充 `docker-compose.yml` 与环境变量模板，用于一键拉起 PostgreSQL、AI 网关及向量数据库。
+## 本地启动 PostgreSQL 16（Phase 1）
+
+```bash
+cd deploy
+cp .env.example .env
+docker compose up -d postgres
+
+# 执行首版建表迁移
+docker compose exec -T postgres psql -U ai_infra -d ai_infra < ../runtime/migrations/0001_init_core_tables.up.sql
+```
