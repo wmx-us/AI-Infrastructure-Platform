@@ -17,6 +17,8 @@ cd deploy
 cp .env.example .env
 docker compose up -d postgres
 
-# 执行首版建表迁移
-docker compose exec -T postgres psql -U ai_infra -d ai_infra < ../runtime/migrations/0001_init_core_tables.up.sql
+# 执行建表与增量迁移（按编号顺序）
+for f in ../runtime/migrations/*.up.sql; do
+  docker compose exec -T postgres psql -U ai_infra -d ai_infra < "$f"
+done
 ```
