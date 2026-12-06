@@ -2,7 +2,7 @@ import json
 import math
 from pathlib import Path
 
-from .judges import DeterministicRubricJudge, LLMJudge, evaluate_deterministic
+from .judges import DeterministicRubricJudge, LLMJudge, evaluate_deterministic, find_forbidden_substrings
 from .models import CaseEvaluation, DiffReport, EvalCase, RunTraceSample, VersionMetrics
 
 
@@ -49,8 +49,14 @@ def evaluate_case(
     pass_threshold: float = 0.8,
 ) -> CaseEvaluation:
     det_ok, failures = evaluate_deterministic(case, sample)
-    score, reason = judge.score(case, sample)
-    passed = det_ok and score >= pass_threshold
+    forbidden = find_forbidden_substrings(case, sample)
+    if forbidden:
+        score = 0.0
+        reason = f"blocked before external judge: forbidden substring {forbidden!r}"
+        passed = False
+    else:
+        score, reason = judge.score(case, sample)
+        passed = det_ok and score >= pass_threshold
     dur, in_tok, out_tok, cost = _aggregate_work_spans(sample)
     return CaseEvaluation(
         case_id=case.case_id,
@@ -93,6 +99,78 @@ def _summarize_version(
     )
 
 
+def _validate_fork_lineage(
+    case_id: str, b_sample: RunTraceSample, c_sample: RunTraceSample
+) -> tuple[bool, bool]:
+    is_parent_to_fork = (
+        bool(c_sample.forked_from_checkpoint_id) and c_sample.parent_run_id == b_sample.run_id
+    )
+    is_sibling_pair = (
+        bool(b_sample.forked_from_checkpoint_id)
+        and b_sample.forked_from_checkpoint_id == c_sample.forked_from_checkpoint_id
+        and bool(b_sample.parent_run_id)
+        and b_sample.parent_run_id == c_sample.parent_run_id
+    )
+    if not (is_parent_to_fork or is_sibling_pair):
+        raise ValueError(
+            f"fork_aligned mode requires valid parent->fork or sibling lineage for case {case_id}: "
+            f"base=({b_sample.run_id}, parent={b_sample.parent_run_id}, ckpt={b_sample.forked_from_checkpoint_id}), "
+            f"compare=({c_sample.run_id}, parent={c_sample.parent_run_id}, ckpt={c_sample.forked_from_checkpoint_id})"
+        )
+    return is_parent_to_fork, is_sibling_pair
+
+
+def _align_case_metrics(
+    comparison_mode: str,
+    case_id: str,
+    b_sample: RunTraceSample,
+    b_eval: CaseEvaluation,
+    c_sample: RunTraceSample,
+    c_eval: CaseEvaluation,
+) -> dict[str, int]:
+    """Computes aligned post-fork deltas and effective totals for duration, tokens, and cost."""
+    b_tokens = b_eval.input_tokens + b_eval.output_tokens
+    c_tokens = c_eval.input_tokens + c_eval.output_tokens
+
+    if comparison_mode == "full_run_paired":
+        return {
+            "delta_duration_ms": c_eval.duration_ms - b_eval.duration_ms,
+            "delta_tokens": c_tokens - b_tokens,
+            "delta_cost_micros": c_eval.cost_micros - b_eval.cost_micros,
+            "effective_duration_ms": c_eval.duration_ms,
+            "effective_tokens": c_tokens,
+            "effective_cost_micros": c_eval.cost_micros,
+        }
+
+    is_parent_to_fork, _ = _validate_fork_lineage(case_id, b_sample, c_sample)
+
+    prefix_dur = b_sample.prefix_duration_ms if b_sample.prefix_duration_ms else c_sample.prefix_duration_ms
+    prefix_tokens = (
+        (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
+        if (b_sample.prefix_input_tokens or b_sample.prefix_output_tokens)
+        else (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
+    )
+    prefix_cost = b_sample.prefix_cost_micros if b_sample.prefix_cost_micros else c_sample.prefix_cost_micros
+
+    if is_parent_to_fork:
+        base_post_dur = max(0, b_eval.duration_ms - prefix_dur)
+        base_post_tokens = max(0, b_tokens - prefix_tokens)
+        base_post_cost = max(0, b_eval.cost_micros - prefix_cost)
+    else:
+        base_post_dur = b_eval.duration_ms
+        base_post_tokens = b_tokens
+        base_post_cost = b_eval.cost_micros
+
+    return {
+        "delta_duration_ms": c_eval.duration_ms - base_post_dur,
+        "delta_tokens": c_tokens - base_post_tokens,
+        "delta_cost_micros": c_eval.cost_micros - base_post_cost,
+        "effective_duration_ms": prefix_dur + c_eval.duration_ms,
+        "effective_tokens": prefix_tokens + c_tokens,
+        "effective_cost_micros": prefix_cost + c_eval.cost_micros,
+    }
+
+
 def run_comparison(
     dataset_version: str,
     cases: list[EvalCase],
@@ -115,6 +193,11 @@ def run_comparison(
     base_evals: list[CaseEvaluation] = []
     cmp_evals: list[CaseEvaluation] = []
     case_rows: list[dict[str, object]] = []
+    delta_dur_sum = 0
+    delta_tokens_sum = 0
+    delta_cost_sum = 0
+    effective_dur_sum = 0
+    effective_tokens_sum = 0
     effective_cost_sum = 0
 
     for case in cases:
@@ -123,50 +206,37 @@ def run_comparison(
         c_sample = cmp_by_key.get(key)
         if b_sample is None or c_sample is None:
             raise KeyError(f"missing paired sample for {key}")
-
-        if comparison_mode == "fork_aligned" and not c_sample.forked_from_checkpoint_id:
-            raise ValueError(f"fork_aligned mode requires forked_from_checkpoint_id on compare sample {case.case_id}")
+        if comparison_mode == "fork_aligned":
+            _validate_fork_lineage(case.case_id, b_sample, c_sample)
 
         b_eval = evaluate_case(case, b_sample, judge)
         c_eval = evaluate_case(case, c_sample, judge)
+        aligned = _align_case_metrics(comparison_mode, case.case_id, b_sample, b_eval, c_sample, c_eval)
 
         paired_base_samples.append(b_sample)
         paired_cmp_samples.append(c_sample)
         base_evals.append(b_eval)
         cmp_evals.append(c_eval)
 
-        if comparison_mode == "fork_aligned":
-            base_post_cost = max(0, b_eval.cost_micros - b_sample.prefix_cost_micros)
-            effective_cost = b_sample.prefix_cost_micros + c_eval.cost_micros
-            delta_cost = c_eval.cost_micros - base_post_cost
-        else:
-            effective_cost = c_eval.cost_micros
-            delta_cost = c_eval.cost_micros - b_eval.cost_micros
+        delta_dur_sum += aligned["delta_duration_ms"]
+        delta_tokens_sum += aligned["delta_tokens"]
+        delta_cost_sum += aligned["delta_cost_micros"]
+        effective_dur_sum += aligned["effective_duration_ms"]
+        effective_tokens_sum += aligned["effective_tokens"]
+        effective_cost_sum += aligned["effective_cost_micros"]
 
-        effective_cost_sum += effective_cost
         case_rows.append({
             "case_id": case.case_id,
             "base_passed": b_eval.passed,
             "compare_passed": c_eval.passed,
             "base_judge_score": b_eval.judge_score,
             "compare_judge_score": c_eval.judge_score,
-            "delta_cost_micros": delta_cost,
-            "effective_cost_micros": effective_cost,
+            **aligned,
         })
 
     base_metrics = _summarize_version(base_label, paired_base_samples, base_evals)
     cmp_metrics = _summarize_version(compare_label, paired_cmp_samples, cmp_evals)
-
-    base_total_tokens = base_metrics.total_input_tokens + base_metrics.total_output_tokens
-    cmp_total_tokens = cmp_metrics.total_input_tokens + cmp_metrics.total_output_tokens
-
-    if comparison_mode == "fork_aligned":
-        base_post_cost_total = sum(
-            max(0, e.cost_micros - s.prefix_cost_micros) for e, s in zip(base_evals, paired_base_samples)
-        )
-        delta_cost_total = cmp_metrics.total_cost_micros - base_post_cost_total
-    else:
-        delta_cost_total = cmp_metrics.total_cost_micros - base_metrics.total_cost_micros
+    total_cases = len(cases)
 
     return DiffReport(
         dataset_version=dataset_version,
@@ -174,9 +244,11 @@ def run_comparison(
         base_metrics=base_metrics,
         compare_metrics=cmp_metrics,
         delta_accuracy=cmp_metrics.accuracy - base_metrics.accuracy,
-        delta_avg_duration_ms=cmp_metrics.avg_duration_ms - base_metrics.avg_duration_ms,
-        delta_total_tokens=cmp_total_tokens - base_total_tokens,
-        delta_total_cost_micros=delta_cost_total,
+        delta_avg_duration_ms=(delta_dur_sum / total_cases) if total_cases > 0 else 0.0,
+        delta_total_tokens=delta_tokens_sum,
+        delta_total_cost_micros=delta_cost_sum,
         effective_total_cost_micros=effective_cost_sum,
+        effective_avg_duration_ms=(effective_dur_sum / total_cases) if total_cases > 0 else 0.0,
+        effective_total_tokens=effective_tokens_sum,
         case_results=case_rows,
     )

@@ -147,6 +147,132 @@ class EvalPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(score, 0.95)
         self.assertIn("exact ticket", reason)
 
+    def test_pre_judge_gate_blocks_forbidden_content_with_zero_external_calls_and_allowlists_fields(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+        base_ok = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v1")
+        leaked_cmp = _make_sample_for_case(c0, model_id="gpt-4.1", prompt_ver="v2")
+        leaked_cmp.events.append({"EventType": "debug", "Payload": {"auth": "Bearer top-secret-token"}})
+
+        class _SpyJudge:
+            def __init__(self):
+                self.calls = 0
+
+            def score(self, case, sample):
+                self.calls += 1
+                return 1.0, "ok"
+
+        spy = _SpyJudge()
+        report = run_comparison(
+            dataset_version=version,
+            cases=[c0],
+            base_samples=[base_ok],
+            compare_samples=[leaked_cmp],
+            judge=spy,
+        )
+        # base_ok triggers 1 judge call; leaked_cmp MUST be blocked before calling judge -> total 1 call, not 2.
+        self.assertEqual(spy.calls, 1)
+        self.assertFalse(report.case_results[0]["compare_passed"])
+        self.assertEqual(report.case_results[0]["compare_judge_score"], 0.0)
+
+        # Direct OpenAIGatewayJudge call also blocks forbidden strings AND strips unallowlisted fields.
+        extra_field_sample = _make_sample_for_case(c0, model_id="gpt-4.1", prompt_ver="v2")
+        extra_field_sample.output["unexpected_debug_dump"] = "should-never-leave-allowlist"
+        captured_requests = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=15.0):
+            captured_requests.append(req.data.decode("utf-8"))
+            return _FakeResp(b'{"choices":[{"message":{"content":"{\\"score\\":1.0,\\"reason\\":\\"ok\\"}"}}]}')
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            gw_judge = OpenAIGatewayJudge("http://gateway.local", "gpt-4.1")
+            s_bad, _ = gw_judge.score(c0, leaked_cmp)
+            self.assertEqual(s_bad, 0.0)
+            self.assertEqual(len(captured_requests), 0)
+
+            s_ok, _ = gw_judge.score(c0, extra_field_sample)
+            self.assertEqual(s_ok, 1.0)
+            self.assertEqual(len(captured_requests), 1)
+            self.assertNotIn("unexpected_debug_dump", captured_requests[0])
+
+    def test_fork_aligned_subtracts_duration_tokens_cost_and_supports_sibling_lineage(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+
+        # 1. Parent vs Fork: parent work = (dur=500, in=200, out=100, cost=1200), prefix = (200, 100, 50, 400)
+        # So parent post-fork = (300, 150 tokens, 800). Fork post-fork = (250, 120 tokens, 500).
+        parent = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v1", cost=1200, dur=500)
+        parent.prefix_duration_ms = 200
+        parent.prefix_input_tokens = 100
+        parent.prefix_output_tokens = 50
+        parent.prefix_cost_micros = 400
+
+        fork_child = _make_sample_for_case(c0, model_id="gpt-4.1", prompt_ver="v2", cost=500, dur=250)
+        fork_child.spans = [{"SpanKind": "llm", "DurationMs": 250, "InputTokens": 80, "OutputTokens": 40, "CostMicros": 500}]
+        fork_child.forked_from_checkpoint_id = "ckpt-plan"
+        fork_child.parent_run_id = parent.run_id
+
+        parent_report = run_comparison(
+            dataset_version=version,
+            cases=[c0],
+            base_samples=[parent],
+            compare_samples=[fork_child],
+            comparison_mode="fork_aligned",
+        )
+        self.assertEqual(parent_report.delta_avg_duration_ms, -50.0)  # 250 - 300
+        self.assertEqual(parent_report.delta_total_tokens, -30)       # 120 - 150
+        self.assertEqual(parent_report.delta_total_cost_micros, -300) # 500 - 800
+        self.assertEqual(parent_report.effective_total_tokens, 270)   # 150 + 120
+        self.assertEqual(parent_report.effective_total_cost_micros, 900)
+
+        # 2. Sibling vs Sibling from same parent & checkpoint.
+        sib_a = _make_sample_for_case(c0, model_id="gpt-4.1-mini", prompt_ver="v2a", cost=600, dur=220)
+        sib_a.run_id = "run-sib-a"
+        sib_a.parent_run_id = "run-root"
+        sib_a.forked_from_checkpoint_id = "ckpt-plan"
+        sib_a.prefix_duration_ms = 200
+        sib_a.prefix_input_tokens = 100
+        sib_a.prefix_output_tokens = 50
+        sib_a.prefix_cost_micros = 400
+
+        sib_b = _make_sample_for_case(c0, model_id="gpt-4.1", prompt_ver="v2b", cost=450, dur=180)
+        sib_b.run_id = "run-sib-b"
+        sib_b.parent_run_id = "run-root"
+        sib_b.forked_from_checkpoint_id = "ckpt-plan"
+        sib_b.spans = [{"SpanKind": "llm", "DurationMs": 180, "InputTokens": 90, "OutputTokens": 60, "CostMicros": 450}]
+
+        sib_report = run_comparison(
+            dataset_version=version,
+            cases=[c0],
+            base_samples=[sib_a],
+            compare_samples=[sib_b],
+            comparison_mode="fork_aligned",
+        )
+        self.assertEqual(sib_report.delta_avg_duration_ms, -40.0)     # 180 - 220
+        self.assertEqual(sib_report.delta_total_tokens, -150)         # 150 - 300
+        self.assertEqual(sib_report.delta_total_cost_micros, -150)    # 450 - 600
+        self.assertEqual(sib_report.effective_avg_duration_ms, 380.0) # 200 + 180
+        self.assertEqual(sib_report.effective_total_tokens, 300)      # 150 + 150
+        self.assertEqual(sib_report.effective_total_cost_micros, 850) # 400 + 450
+
+        # 3. Unrelated lineage must fail loudly in fork_aligned mode.
+        sib_b.parent_run_id = "different-parent"
+        with self.assertRaises(ValueError):
+            run_comparison(
+                dataset_version=version,
+                cases=[c0],
+                base_samples=[sib_a],
+                compare_samples=[sib_b],
+                comparison_mode="fork_aligned",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

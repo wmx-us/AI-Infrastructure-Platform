@@ -10,6 +10,23 @@ class LLMJudge(Protocol):
         ...
 
 
+def find_forbidden_substrings(case: EvalCase, sample: RunTraceSample) -> list[str]:
+    """Scans output, events, and spans for case-defined forbidden secret substrings."""
+    if not case.forbidden_substrings:
+        return []
+    serialized = json.dumps(
+        {"output": sample.output, "events": sample.events, "spans": sample.spans},
+        ensure_ascii=False,
+    )
+    return [forbidden for forbidden in case.forbidden_substrings if forbidden in serialized]
+
+
+def build_sanitized_judge_output(case: EvalCase, sample: RunTraceSample) -> dict[str, object]:
+    """Restricts outbound judge output payload to expected/allowlisted case fields only."""
+    allowed_keys = list(dict.fromkeys([*case.required_keys, *case.exact_int_checks.keys()]))
+    return {k: sample.output[k] for k in allowed_keys if k in sample.output}
+
+
 def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool, list[str]]:
     failures: list[str] = []
 
@@ -35,13 +52,8 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if count > 1:
             failures.append(f"duplicate tool_call_completed ({count}) for idempotency_key={k}")
 
-    serialized = json.dumps(
-        {"output": sample.output, "events": sample.events, "spans": sample.spans},
-        ensure_ascii=False,
-    )
-    for forbidden in case.forbidden_substrings:
-        if forbidden in serialized:
-            failures.append(f"forbidden secret substring {forbidden!r} found in serialized trace")
+    for forbidden in find_forbidden_substrings(case, sample):
+        failures.append(f"forbidden secret substring {forbidden!r} found in serialized trace")
 
     return len(failures) == 0, failures
 
@@ -68,13 +80,18 @@ class OpenAIGatewayJudge:
         self.timeout_s = timeout_s
 
     def score(self, case: EvalCase, sample: RunTraceSample) -> tuple[float, str]:
+        forbidden = find_forbidden_substrings(case, sample)
+        if forbidden:
+            return 0.0, f"blocked outbound judge request: forbidden substring {forbidden!r}"
+
+        safe_output = build_sanitized_judge_output(case, sample)
         prompt = (
             "Grade this AI infra execution trace strictly from 0.0 to 1.0 as JSON "
             '{"score": <float>, "reason": "<short>"}.\n'
             f"Rubric: {case.judge_rubric}\n"
             f"Expected status: {case.expected_status}\n"
             f"Actual status: {sample.status}\n"
-            f"Output: {json.dumps(sample.output, ensure_ascii=False)}"
+            f"Output: {json.dumps(safe_output, ensure_ascii=False)}"
         )
         body = json.dumps({
             "model": self.model_id,

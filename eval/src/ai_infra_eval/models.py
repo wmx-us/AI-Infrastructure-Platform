@@ -76,6 +76,8 @@ class DiffReport:
     delta_total_tokens: int
     delta_total_cost_micros: int
     effective_total_cost_micros: int
+    effective_avg_duration_ms: float = 0.0
+    effective_total_tokens: int = 0
     case_results: list[dict[str, Any]] = field(default_factory=list)
 
     def to_api_payload(self) -> dict[str, Any]:
@@ -97,6 +99,8 @@ class DiffReport:
                 "delta_avg_duration_ms": round(self.delta_avg_duration_ms, 2),
                 "delta_total_tokens": self.delta_total_tokens,
                 "delta_total_cost_micros": self.delta_total_cost_micros,
+                "effective_avg_duration_ms": round(self.effective_avg_duration_ms, 2),
+                "effective_total_tokens": self.effective_total_tokens,
                 "effective_total_cost_micros": self.effective_total_cost_micros,
                 "base": vars(self.base_metrics),
                 "compare": vars(self.compare_metrics),

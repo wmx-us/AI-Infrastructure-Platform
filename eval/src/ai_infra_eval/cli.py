@@ -42,6 +42,7 @@ def main() -> None:
     parser.add_argument("--compare-label", default="candidate")
     parser.add_argument("--publish-url", default="", help="Optional runtime control plane URL to publish report")
     parser.add_argument("--tenant-id", default="default-tenant")
+    parser.add_argument("--bearer-token", default="", help="Optional signed Bearer token when hmac_bearer is enabled")
     args = parser.parse_args()
 
     dataset_version, cases = load_dataset(args.dataset)
@@ -59,7 +60,12 @@ def main() -> None:
     )
     payload = report.to_api_payload()
     if args.publish_url:
-        client = ControlPlaneClient(args.publish_url, tenant_id=args.tenant_id, role="eval_exporter")
+        client = ControlPlaneClient(
+            args.publish_url,
+            tenant_id=args.tenant_id,
+            role="eval_exporter",
+            bearer_token=args.bearer_token,
+        )
         published = client.publish_report(payload)
         print(json.dumps({"published": published, "report": payload}, indent=2, ensure_ascii=False))
         return
