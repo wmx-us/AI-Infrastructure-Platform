@@ -184,4 +184,16 @@ type RunStore interface {
 	ForkPreview(ctx context.Context, runID, checkpointID string) (ForkPreviewResult, error)
 	ForkRun(ctx context.Context, in ForkRunInput) (domain.Run, error)
 	DiffRuns(ctx context.Context, baseRunID, compareRunID string) (RunDiffResult, error)
+	ResolveApproval(ctx context.Context, in ResolveApprovalInput) (domain.Run, bool, error)
+	SaveEvalReport(ctx context.Context, report domain.EvalReport) (domain.EvalReport, error)
+	ListEvalReports(ctx context.Context, tenantID string, limit int) ([]domain.EvalReport, error)
+}
+
+// ResolveApprovalInput resolves a waiting_approval run idempotently.
+type ResolveApprovalInput struct {
+	RunID          string
+	IdempotencyKey string
+	ApproverRole   string
+	Decision       string // "approved" or "rejected"
+	Reason         string
 }

@@ -117,6 +117,8 @@ var (
 	ErrInvalidCheckpoint = errors.New("checkpoint does not belong to target run")
 	// ErrInvalidForkMode indicates an unsupported fork_side_effect_mode value.
 	ErrInvalidForkMode = errors.New("invalid fork_side_effect_mode")
+	// ErrInvalidApprovalState indicates approval resolution was called when run is not waiting_approval.
+	ErrInvalidApprovalState = errors.New("run is not waiting for approval")
 )
 
 // Run represents a row in the runs table.
@@ -172,6 +174,26 @@ type Span struct {
 	EndedAt        time.Time
 	DurationMs     int64
 	CreatedAt      time.Time
+}
+
+// EvalReport persists aggregated version comparison metrics from the Python eval pipeline.
+type EvalReport struct {
+	ID               string
+	TenantID         string
+	DatasetVersion   string
+	ComparisonMode   string
+	BaseLabel        string
+	CompareLabel     string
+	BaseModelID      string
+	CompareModelID   string
+	BasePromptVer    string
+	ComparePromptVer string
+	PricingVersion   string
+	CaseCount        int
+	BaseAccuracy     float64
+	CompareAccuracy  float64
+	SummaryPayload   json.RawMessage
+	CreatedAt        time.Time
 }
 
 // Event represents an immutable record in the events table.

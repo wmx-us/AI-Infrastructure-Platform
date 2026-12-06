@@ -839,6 +839,157 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
 }
 
+func (s *Store) ResolveApproval(ctx context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
+	if in.IdempotencyKey == "" {
+		return domain.Run{}, false, errors.New("approval resolution requires non-empty idempotency_key")
+	}
+	payload, err := domain.SanitizeEventPayload(
+		domain.EventApprovalResolved,
+		domain.RedactPayload(map[string]any{
+			"approver_role": in.ApproverRole,
+			"decision":      in.Decision,
+			"reason":        in.Reason,
+		}),
+	)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	run, err := scanRun(tx.QueryRowContext(ctx, `
+		SELECT `+runSelectCols+`
+		FROM runs
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, in.RunID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Run{}, false, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+
+	var existingID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM events
+		WHERE run_id = $1::uuid
+		  AND event_type = 'approval_resolved'
+		  AND idempotency_key = $2
+	`, in.RunID, in.IdempotencyKey).Scan(&existingID)
+	if err == nil {
+		return run, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return domain.Run{}, false, err
+	}
+
+	if run.Status != domain.RunStatusWaitingApproval {
+		return domain.Run{}, false, domain.ErrInvalidApprovalState
+	}
+
+	nextStatus := domain.RunStatusQueued
+	markCompleted := false
+	if in.Decision == "rejected" {
+		nextStatus = domain.RunStatusCancelled
+		markCompleted = true
+	}
+	nextSeq := run.LastEventSeq + 1
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO events (run_id, seq, event_type, fencing_token, idempotency_key, payload)
+		VALUES ($1::uuid, $2, 'approval_resolved', $3, $4, $5::jsonb)
+	`, in.RunID, nextSeq, run.FencingToken, in.IdempotencyKey, string(payload)); err != nil {
+		return domain.Run{}, false, err
+	}
+
+	updated, err := scanRun(tx.QueryRowContext(ctx, `
+		UPDATE runs
+		SET status = $1,
+		    last_event_seq = $2,
+		    lease_owner = NULL,
+		    lease_expires_at = NULL,
+		    completed_at = CASE WHEN $3 THEN NOW() ELSE completed_at END,
+		    updated_at = NOW()
+		WHERE id = $4::uuid
+		RETURNING `+runSelectCols,
+		string(nextStatus), nextSeq, markCompleted, in.RunID))
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return domain.Run{}, false, err
+	}
+	return updated, true, nil
+}
+
+func (s *Store) SaveEvalReport(ctx context.Context, report domain.EvalReport) (domain.EvalReport, error) {
+	summary, err := domain.SanitizeJSONObject(report.SummaryPayload)
+	if err != nil {
+		return domain.EvalReport{}, fmt.Errorf("eval summary_payload: %w", err)
+	}
+
+	err = s.db.QueryRowContext(ctx, `
+		INSERT INTO eval_reports (
+			tenant_id, dataset_version, comparison_mode, base_label, compare_label,
+			base_model_id, compare_model_id, base_prompt_ver, compare_prompt_ver,
+			pricing_version, case_count, base_accuracy, compare_accuracy, summary_payload
+		)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), $11, $12, $13, $14::jsonb)
+		RETURNING id::text, created_at
+	`, report.TenantID, report.DatasetVersion, report.ComparisonMode, report.BaseLabel, report.CompareLabel,
+		report.BaseModelID, report.CompareModelID, report.BasePromptVer, report.ComparePromptVer,
+		report.PricingVersion, report.CaseCount, report.BaseAccuracy, report.CompareAccuracy, string(summary),
+	).Scan(&report.ID, &report.CreatedAt)
+	if err != nil {
+		return domain.EvalReport{}, err
+	}
+	report.SummaryPayload = summary
+	return report, nil
+}
+
+func (s *Store) ListEvalReports(ctx context.Context, tenantID string, limit int) ([]domain.EvalReport, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id::text, tenant_id, dataset_version, comparison_mode, base_label, compare_label,
+		       COALESCE(base_model_id, ''), COALESCE(compare_model_id, ''),
+		       COALESCE(base_prompt_ver, ''), COALESCE(compare_prompt_ver, ''),
+		       COALESCE(pricing_version, ''), case_count, base_accuracy, compare_accuracy,
+		       summary_payload, created_at
+		FROM eval_reports
+		WHERE tenant_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2
+	`, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.EvalReport
+	for rows.Next() {
+		var r domain.EvalReport
+		if err := rows.Scan(
+			&r.ID, &r.TenantID, &r.DatasetVersion, &r.ComparisonMode, &r.BaseLabel, &r.CompareLabel,
+			&r.BaseModelID, &r.CompareModelID, &r.BasePromptVer, &r.ComparePromptVer,
+			&r.PricingVersion, &r.CaseCount, &r.BaseAccuracy, &r.CompareAccuracy,
+			&r.SummaryPayload, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 type rowQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }

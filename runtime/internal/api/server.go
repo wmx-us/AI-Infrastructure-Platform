@@ -51,8 +51,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/runs/{id}/checkpoints", s.handleListCheckpoints)
 	s.mux.HandleFunc("GET /v1/runs/{id}/checkpoints/{ckpt_id}/fork-preview", s.handleForkPreview)
 	s.mux.HandleFunc("POST /v1/runs/{id}/fork", s.handleForkRun)
+	s.mux.HandleFunc("POST /v1/runs/{id}/approve", s.handleApproveRun)
 	s.mux.HandleFunc("GET /v1/runs/{id}/diff", s.handleDiffRuns)
 	s.mux.HandleFunc("GET /v1/runs/{id}/eval-export", s.handleEvalExport)
+	s.mux.HandleFunc("POST /v1/eval-reports", s.handleCreateEvalReport)
+	s.mux.HandleFunc("GET /v1/eval-reports", s.handleListEvalReports)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -339,6 +342,122 @@ func (s *Server) handleEvalExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type approveRunPayload struct {
+	IdempotencyKey string `json:"idempotency_key"`
+	Decision       string `json:"decision"`
+	Reason         string `json:"reason"`
+}
+
+func (s *Server) handleApproveRun(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	runID := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), runID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !requireAuth(w, p, auth.ActionForkRun, run.TenantID) {
+		return
+	}
+	var req approveRunPayload
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid request JSON: %v", err))
+		return
+	}
+	if req.IdempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, "idempotency_key is required")
+		return
+	}
+	if req.Decision != "approved" && req.Decision != "rejected" {
+		writeError(w, http.StatusBadRequest, "decision must be 'approved' or 'rejected'")
+		return
+	}
+
+	updated, applied, err := s.store.ResolveApproval(r.Context(), store.ResolveApprovalInput{
+		RunID:          runID,
+		IdempotencyKey: req.IdempotencyKey,
+		ApproverRole:   string(p.Role),
+		Decision:       req.Decision,
+		Reason:         req.Reason,
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applied": applied, "run": updated})
+}
+
+type createEvalReportPayload struct {
+	DatasetVersion   string          `json:"dataset_version"`
+	ComparisonMode   string          `json:"comparison_mode"`
+	BaseLabel        string          `json:"base_label"`
+	CompareLabel     string          `json:"compare_label"`
+	BaseModelID      string          `json:"base_model_id"`
+	CompareModelID   string          `json:"compare_model_id"`
+	BasePromptVer    string          `json:"base_prompt_ver"`
+	ComparePromptVer string          `json:"compare_prompt_ver"`
+	PricingVersion   string          `json:"pricing_version"`
+	CaseCount        int             `json:"case_count"`
+	BaseAccuracy     float64         `json:"base_accuracy"`
+	CompareAccuracy  float64         `json:"compare_accuracy"`
+	SummaryPayload   json.RawMessage `json:"summary_payload"`
+}
+
+func (s *Server) handleCreateEvalReport(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !requireAuth(w, p, auth.ActionExportEval, p.TenantID) {
+		return
+	}
+	var req createEvalReportPayload
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid request JSON: %v", err))
+		return
+	}
+	saved, err := s.store.SaveEvalReport(r.Context(), domain.EvalReport{
+		TenantID:         p.TenantID,
+		DatasetVersion:   req.DatasetVersion,
+		ComparisonMode:   req.ComparisonMode,
+		BaseLabel:        req.BaseLabel,
+		CompareLabel:     req.CompareLabel,
+		BaseModelID:      req.BaseModelID,
+		CompareModelID:   req.CompareModelID,
+		BasePromptVer:    req.BasePromptVer,
+		ComparePromptVer: req.ComparePromptVer,
+		PricingVersion:   req.PricingVersion,
+		CaseCount:        req.CaseCount,
+		BaseAccuracy:     req.BaseAccuracy,
+		CompareAccuracy:  req.CompareAccuracy,
+		SummaryPayload:   req.SummaryPayload,
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"report": saved})
+}
+
+func (s *Server) handleListEvalReports(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if !requireAuth(w, p, auth.ActionViewRun, p.TenantID) {
+		return
+	}
+	reports, err := s.store.ListEvalReports(r.Context(), p.TenantID, 20)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reports": reports})
+}
+
 func requirePrincipal(w http.ResponseWriter, r *http.Request) (domain.Principal, bool) {
 	p, err := auth.ParsePrincipal(r)
 	if err != nil {
@@ -362,7 +481,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, domain.ErrInvalidJSON), errors.Is(err, domain.ErrInvalidCheckpoint), errors.Is(err, domain.ErrInvalidForkMode):
+	case errors.Is(err, domain.ErrInvalidJSON), errors.Is(err, domain.ErrInvalidCheckpoint), errors.Is(err, domain.ErrInvalidForkMode), errors.Is(err, domain.ErrInvalidApprovalState):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())

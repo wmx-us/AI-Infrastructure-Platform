@@ -39,6 +39,7 @@ type ToolRequest struct {
 	Capability     domain.ToolCapability
 	IdempotencyKey string
 	AuthRef        string
+	CallTimeout    time.Duration
 	Args           map[string]any
 }
 
@@ -201,7 +202,9 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		outcome := driver.Execute(ctx, req)
+		callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
+		outcome := driver.Execute(callCtx, req)
+		cancelCall()
 		if outcome.Err == nil && !outcome.Ambiguous {
 			return e.persistSuccess(ctx, req, outcome.Receipt)
 		}
@@ -302,7 +305,9 @@ func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, drive
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		outcome := driver.Execute(ctx, req)
+		callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
+		outcome := driver.Execute(callCtx, req)
+		cancelCall()
 		if outcome.Err == nil && !outcome.Ambiguous {
 			return e.persistSuccess(ctx, req, outcome.Receipt)
 		}
@@ -349,7 +354,9 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		lookup := driver.Lookup(ctx, req)
+		lookupCtx, cancelLookup := withOptionalTimeout(ctx, req.CallTimeout)
+		lookup := driver.Lookup(lookupCtx, req)
+		cancelLookup()
 		if lookup.Err == nil {
 			switch lookup.Status {
 			case LookupStatusConfirmedApplied:
@@ -359,7 +366,9 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				outcome := driver.Execute(ctx, req)
+				callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
+				outcome := driver.Execute(callCtx, req)
+				cancelCall()
 				if outcome.Err == nil && !outcome.Ambiguous {
 					return e.persistSuccess(ctx, req, outcome.Receipt)
 				}
@@ -495,6 +504,13 @@ func restoreRequestFromStartedEvent(req ToolRequest, started *domain.Event) Tool
 		}
 	}
 	return req
+}
+
+func withOptionalTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

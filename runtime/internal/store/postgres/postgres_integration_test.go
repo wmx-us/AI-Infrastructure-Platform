@@ -438,13 +438,13 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 		t.Fatalf("insert historical 0001 run failed: %v", err)
 	}
 
-	// 2. Upgrade from 0001 -> 0002 -> 0003 -> 0004 incrementally, then re-run migrate (must be idempotent).
+	// 2. Upgrade from 0001 -> 0002 -> 0003 -> 0004 -> 0005 incrementally, then re-run migrate (must be idempotent).
 	applied, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 3 {
-		t.Fatalf("expected 3 incremental migrations (0002, 0003, 0004), got %v", applied)
+	if len(applied) != 4 {
+		t.Fatalf("expected 4 incremental migrations (0002..0005), got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -685,5 +685,67 @@ func TestPostgresIntegration_SpansForkPreviewAndAlignedDiff(t *testing.T) {
 	}
 	if diff.Mode != "fork_aligned" || diff.BasePrefix.CostMicros != 200 || diff.BasePostFork.CostMicros != 800 || diff.ComparePostFork.CostMicros != 350 {
 		t.Fatalf("unexpected PG aligned diff: %+v", diff)
+	}
+}
+
+func TestPostgresIntegration_ApprovalSuspensionIdempotentAndEvalReports(t *testing.T) {
+	db, _ := openIsolatedTestDB(t, true, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st := postgres.New(db)
+	run, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "pg-t3", ThreadID: "pg-th3", TraceID: "pg-tr3", TaskType: "demo_echo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acq, err := st.AcquireOrTakeoverLease(ctx, "pg-w-appr", 5*time.Second, "demo_echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := domain.RunStatusWaitingApproval
+	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "pg-w-appr",
+		FencingToken: acq.FencingToken,
+		NextStatus:   &waiting,
+		Events:       []store.NewEvent{{EventType: domain.EventApprovalRequested, StepName: "approve"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate callback must apply once and write only 1 approval_resolved event.
+	r1, applied1, err := st.ResolveApproval(ctx, store.ResolveApprovalInput{
+		RunID: run.ID, IdempotencyKey: "pg-appr-1", ApproverRole: "admin", Decision: "approved",
+	})
+	if err != nil || !applied1 || r1.Status != domain.RunStatusQueued {
+		t.Fatalf("first approval failed: applied=%v status=%s err=%v", applied1, r1.Status, err)
+	}
+	r2, applied2, err := st.ResolveApproval(ctx, store.ResolveApprovalInput{
+		RunID: run.ID, IdempotencyKey: "pg-appr-1", ApproverRole: "admin", Decision: "approved",
+	})
+	if err != nil || applied2 || r2.Status != domain.RunStatusQueued {
+		t.Fatalf("duplicate approval not idempotent: applied=%v status=%s err=%v", applied2, r2.Status, err)
+	}
+
+	// Persist and read back eval report in PG16.
+	saved, err := st.SaveEvalReport(ctx, domain.EvalReport{
+		TenantID: "pg-t3", DatasetVersion: "v1.0", ComparisonMode: "full_run_paired",
+		BaseLabel: "v1", CompareLabel: "v2", BaseModelID: "gpt-4.1-mini", CompareModelID: "gpt-4.1",
+		BasePromptVer: "v1", ComparePromptVer: "v2", PricingVersion: "2026-12",
+		CaseCount: 35, BaseAccuracy: 0.80, CompareAccuracy: 0.94,
+		SummaryPayload: json.RawMessage(`{"delta_accuracy":0.14,"api_key":"must-redact"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved.SummaryPayload), "must-redact") {
+		t.Fatalf("eval report summary leaked secret: %s", saved.SummaryPayload)
+	}
+	reports, err := st.ListEvalReports(ctx, "pg-t3", 10)
+	if err != nil || len(reports) != 1 || reports[0].CaseCount != 35 {
+		t.Fatalf("list eval reports failed: err=%v reports=%+v", err, reports)
 	}
 }

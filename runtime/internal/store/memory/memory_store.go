@@ -27,6 +27,7 @@ type Store struct {
 	events      map[string][]domain.Event
 	checkpoints map[string][]domain.Checkpoint
 	spans       map[string][]domain.Span
+	evalReports []domain.EvalReport
 }
 
 // New creates a transactional memory store. If nowFn is nil, time.Now is used.
@@ -629,6 +630,102 @@ func (s *Store) DiffRuns(ctx context.Context, baseRunID, compareRunID string) (s
 		}
 	}
 	return store.ComputeRunDiff(base, baseSpans, compare, compareSpans, sharedCkpt), nil
+}
+
+func (s *Store) ResolveApproval(_ context.Context, in store.ResolveApprovalInput) (domain.Run, bool, error) {
+	if in.IdempotencyKey == "" {
+		return domain.Run{}, false, errors.New("approval resolution requires non-empty idempotency_key")
+	}
+
+	payload, err := domain.SanitizeEventPayload(
+		domain.EventApprovalResolved,
+		domain.RedactPayload(map[string]any{
+			"approver_role": in.ApproverRole,
+			"decision":      in.Decision,
+			"reason":        in.Reason,
+		}),
+	)
+	if err != nil {
+		return domain.Run{}, false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run, ok := s.runs[in.RunID]
+	if !ok {
+		return domain.Run{}, false, domain.ErrNotFound
+	}
+	for _, ev := range s.events[in.RunID] {
+		if ev.EventType == domain.EventApprovalResolved && ev.IdempotencyKey == in.IdempotencyKey {
+			return cloneRun(run), false, nil
+		}
+	}
+	if run.Status != domain.RunStatusWaitingApproval {
+		return domain.Run{}, false, domain.ErrInvalidApprovalState
+	}
+
+	now := s.now()
+	nextSeq := run.LastEventSeq + 1
+	nextStatus := domain.RunStatusQueued
+	if in.Decision == "rejected" {
+		nextStatus = domain.RunStatusCancelled
+		t := now
+		run.CompletedAt = &t
+	}
+	run.Status = nextStatus
+	run.LastEventSeq = nextSeq
+	run.UpdatedAt = now
+	run.LeaseOwner = ""
+	run.LeaseExpiresAt = nil
+	s.runs[in.RunID] = run
+
+	s.events[in.RunID] = append(s.events[in.RunID], domain.Event{
+		ID:             s.seqGen.Add(1),
+		RunID:          in.RunID,
+		Seq:            nextSeq,
+		EventType:      domain.EventApprovalResolved,
+		IdempotencyKey: in.IdempotencyKey,
+		FencingToken:   run.FencingToken,
+		Payload:        payload,
+		CreatedAt:      now,
+	})
+	return cloneRun(run), true, nil
+}
+
+func (s *Store) SaveEvalReport(_ context.Context, report domain.EvalReport) (domain.EvalReport, error) {
+	summary, err := domain.SanitizeJSONObject(report.SummaryPayload)
+	if err != nil {
+		return domain.EvalReport{}, fmt.Errorf("eval summary_payload: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if report.ID == "" {
+		report.ID = s.nextID("eval")
+	}
+	if report.CreatedAt.IsZero() {
+		report.CreatedAt = s.now()
+	}
+	report.SummaryPayload = summary
+	s.evalReports = append(s.evalReports, report)
+	return report, nil
+}
+
+func (s *Store) ListEvalReports(_ context.Context, tenantID string, limit int) ([]domain.EvalReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		limit = 20
+	}
+	var out []domain.EvalReport
+	for i := len(s.evalReports) - 1; i >= 0 && len(out) < limit; i-- {
+		r := s.evalReports[i]
+		if tenantID != "" && r.TenantID != tenantID {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func hasToolEvent(evs []domain.Event, key string, evType domain.EventType) bool {
