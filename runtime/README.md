@@ -43,5 +43,7 @@ go run ./cmd/runtime migrate --dir migrations
 go run ./cmd/runtime enqueue --tenant demo --task-type demo_echo --idempotency-key demo-1 --input '{"issue":"test","order_id":9007199254740993}'
 go run ./cmd/runtime worker --once --prefix cli-worker --task-types demo_echo
 go run ./cmd/runtime inspect --run-id <RUN_ID>
-go run ./cmd/runtime serve --addr :8080 --with-demo-worker
+go run ./cmd/runtime serve --addr 127.0.0.1:8080 --with-demo-worker
+# 共享部署需开启签名鉴权（可同时启用 ticket_agent 与 OpenAI 兼容网关）：
+# go run ./cmd/runtime serve --addr 0.0.0.0:8080 --auth-mode hmac_bearer --hmac-secret <SECRET> --task-types demo_echo,ticket_agent --gateway-url <GATEWAY_URL>
 ```
