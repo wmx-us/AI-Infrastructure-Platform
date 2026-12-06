@@ -1,8 +1,6 @@
 -- Migration 0001: Initialize core Phase 1 durable runtime tables
 -- Reference: docs/adr/0003-phase1-postgres-schema-and-lease-state-machine.md
 
-BEGIN;
-
 CREATE TABLE runs (
     id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id                   TEXT NOT NULL,
@@ -116,5 +114,3 @@ ALTER TABLE runs
     FOREIGN KEY (forked_from_checkpoint_id)
     REFERENCES checkpoints(id)
     ON DELETE SET NULL;
-
-COMMIT;

@@ -1,8 +1,6 @@
 -- Migration 0005: Enforce idempotent approval resolution and add eval_reports table
 -- Reference: docs/adr/0009-phase3-fault-injection-gateway-and-eval-pipeline.md
 
-BEGIN;
-
 CREATE UNIQUE INDEX IF NOT EXISTS uq_events_run_approval_resolved
     ON events (run_id, idempotency_key)
     WHERE event_type = 'approval_resolved' AND idempotency_key IS NOT NULL;
@@ -28,5 +26,3 @@ CREATE TABLE IF NOT EXISTS eval_reports (
 
 CREATE INDEX IF NOT EXISTS idx_eval_reports_tenant_created
     ON eval_reports (tenant_id, created_at DESC);
-
-COMMIT;

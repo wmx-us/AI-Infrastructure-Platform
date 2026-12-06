@@ -1,5 +1,5 @@
-// Package migrate provides serialized, version-tracked PostgreSQL SQL migrations
-// backed by a schema_migrations table and PostgreSQL advisory locks.
+// Package migrate provides serialized, transactional PostgreSQL SQL migrations
+// backed by schema_migrations and PostgreSQL advisory locks (ADR-0010).
 package migrate
 
 import (
@@ -14,11 +14,21 @@ import (
 
 const migrationLockID int64 = 728391045
 
-// Up applies unapplied *.up.sql migrations in dir up to maxVersion (inclusive if non-empty).
-// Concurrent invocations are serialized via PostgreSQL session advisory lock.
-// If an existing database has untracked 0001 baseline tables (runs, events, checkpoints),
-// 0001_init_core_tables.up.sql is recorded as applied so incremental upgrades to 0002+ succeed.
+// Up applies unapplied *.up.sql migrations in dir up to maxVersion (inclusive if non-empty),
+// executing each migration's DDL and version insert atomically in the same transaction.
 func Up(ctx context.Context, db *sql.DB, dir string, maxVersion string) ([]string, error) {
+	return UpWithHook(ctx, db, dir, maxVersion, nil)
+}
+
+// UpWithHook behaves like Up and invokes beforeCommit inside the migration transaction
+// right before committing (used to fault-test atomic rollback of DDL + schema_migrations).
+func UpWithHook(
+	ctx context.Context,
+	db *sql.DB,
+	dir string,
+	maxVersion string,
+	beforeCommit func(version string) error,
+) ([]string, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire migration connection: %w", err)
@@ -84,12 +94,30 @@ func Up(ctx context.Context, db *sql.DB, dir string, maxVersion string) ([]strin
 		if readErr != nil {
 			return newlyApplied, fmt.Errorf("read %s: %w", name, readErr)
 		}
-		if _, execErr := conn.ExecContext(ctx, string(sqlBytes)); execErr != nil {
+
+		tx, txErr := conn.BeginTx(ctx, nil)
+		if txErr != nil {
+			return newlyApplied, fmt.Errorf("begin tx for %s: %w", name, txErr)
+		}
+
+		if _, execErr := tx.ExecContext(ctx, string(sqlBytes)); execErr != nil {
+			_ = tx.Rollback()
 			return newlyApplied, fmt.Errorf("apply %s: %w", name, execErr)
 		}
-		if _, insErr := conn.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); insErr != nil {
+		if _, insErr := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); insErr != nil {
+			_ = tx.Rollback()
 			return newlyApplied, fmt.Errorf("record %s: %w", name, insErr)
 		}
+		if beforeCommit != nil {
+			if hookErr := beforeCommit(name); hookErr != nil {
+				_ = tx.Rollback()
+				return newlyApplied, fmt.Errorf("hook abort before commit for %s: %w", name, hookErr)
+			}
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return newlyApplied, fmt.Errorf("commit %s: %w", name, commitErr)
+		}
+
 		newlyApplied = append(newlyApplied, name)
 	}
 

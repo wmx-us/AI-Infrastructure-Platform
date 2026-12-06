@@ -1,8 +1,6 @@
 -- Migration 0004: Add Phase 2 OTel GenAI spans table and Fork policy columns
 -- Reference: docs/adr/0008-phase2-observability-rbac-and-time-travel-fork.md
 
-BEGIN;
-
 ALTER TABLE runs
     ADD COLUMN IF NOT EXISTS fork_side_effect_mode TEXT NOT NULL DEFAULT 'new_operation'
         CHECK (fork_side_effect_mode IN ('new_operation', 'continue_same_operation')),
@@ -37,5 +35,3 @@ CREATE TABLE IF NOT EXISTS spans (
 
 CREATE INDEX IF NOT EXISTS idx_spans_run_started ON spans (run_id, started_at ASC);
 CREATE INDEX IF NOT EXISTS idx_spans_tenant_trace ON spans (tenant_id, trace_id);
-
-COMMIT;
