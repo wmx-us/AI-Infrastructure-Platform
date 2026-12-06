@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -43,15 +44,23 @@ type simulatedTicketService struct {
 	mu              sync.Mutex
 	ticketsByIdem   map[string]string
 	createdCount    int
+	executeCalls    int
 	lookupCalls     int
 	crashOnFirstRun bool
 	return5xx       bool
 	emptyLookups    int
+	lookupErr       error
+	forceLookupStat recovery.LookupStatus
 }
 
-func (s *simulatedTicketService) Execute(_ context.Context, req recovery.ToolRequest) recovery.ToolOutcome {
+func (s *simulatedTicketService) Execute(ctx context.Context, req recovery.ToolRequest) recovery.ToolOutcome {
+	if ctx.Err() != nil {
+		return recovery.ToolOutcome{Ambiguous: true, Err: ctx.Err()}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.executeCalls++
 
 	if req.Capability == domain.ToolCapabilityIdempotent {
 		if existingID, ok := s.ticketsByIdem[req.IdempotencyKey]; ok {
@@ -69,7 +78,6 @@ func (s *simulatedTicketService) Execute(_ context.Context, req recovery.ToolReq
 		return recovery.ToolOutcome{Receipt: map[string]any{"ticket_id": ticketID}}
 	}
 
-	// Non-idempotent (queryable or opaque): always creates a new downstream record if called again!
 	s.createdCount++
 	ticketID := "TKT-NON-IDEM"
 	s.ticketsByIdem[req.IdempotencyKey] = ticketID
@@ -79,11 +87,18 @@ func (s *simulatedTicketService) Execute(_ context.Context, req recovery.ToolReq
 	return recovery.ToolOutcome{Receipt: map[string]any{"ticket_id": ticketID}}
 }
 
-func (s *simulatedTicketService) Lookup(_ context.Context, req recovery.ToolRequest) recovery.LookupOutcome {
+func (s *simulatedTicketService) Lookup(ctx context.Context, req recovery.ToolRequest) recovery.LookupOutcome {
+	if ctx.Err() != nil {
+		return recovery.LookupOutcome{Status: recovery.LookupStatusPendingOrUnknown, Err: ctx.Err()}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.lookupCalls++
+	if s.lookupErr != nil {
+		return recovery.LookupOutcome{Status: s.forceLookupStat, Err: s.lookupErr}
+	}
 	if s.lookupCalls <= s.emptyLookups {
 		return recovery.LookupOutcome{Status: recovery.LookupStatusPendingOrUnknown}
 	}
@@ -94,6 +109,16 @@ func (s *simulatedTicketService) Lookup(_ context.Context, req recovery.ToolRequ
 		}
 	}
 	return recovery.LookupOutcome{Status: recovery.LookupStatusConfirmedAbsent}
+}
+
+func countEventType(evs []domain.Event, eventType domain.EventType) int {
+	n := 0
+	for _, ev := range evs {
+		if ev.EventType == eventType {
+			n++
+		}
+	}
+	return n
 }
 
 func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
@@ -112,8 +137,6 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 		t.Fatalf("CreateRun failed: created=%v err=%v", created, err)
 	}
 
-	// Worker 1 acquires lease, writes pre-step checkpoint + tool_call_started, invokes downstream ticket API
-	// which succeeds downstream, and "crashes" before persisting tool_call_completed.
 	acq1, err := st.AcquireOrTakeoverLease(ctx, "worker-1", 10*time.Second)
 	if err != nil {
 		t.Fatalf("worker-1 lease failed: %v", err)
@@ -143,23 +166,26 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 			StepName:      "create_ticket",
 			StateSnapshot: json.RawMessage(`{"step":"before_create_ticket"}`),
 		},
-		Events: []store.NewEvent{
-			{
-				EventType:      domain.EventToolCallStarted,
-				StepName:       req.StepName,
-				IdempotencyKey: req.IdempotencyKey,
-				ToolCapability: req.Capability,
-				Payload:        domain.RedactPayload(map[string]any{"tool": "ticket_api"}),
-			},
-		},
 	}); err != nil {
-		t.Fatalf("worker-1 intent commit failed: %v", err)
+		t.Fatalf("worker-1 checkpoint failed: %v", err)
 	}
 
-	// Downstream executes & succeeds, then worker-1 dies before persisting receipt!
+	if _, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID:          run.ID,
+		WorkerID:       "worker-1",
+		FencingToken:   acq1.FencingToken,
+		StepName:       req.StepName,
+		ToolName:       req.ToolName,
+		Capability:     req.Capability,
+		IdempotencyKey: req.IdempotencyKey,
+		Payload:        json.RawMessage(`{"tool_name":"ticket_api"}`),
+	}); err != nil {
+		t.Fatalf("worker-1 claim failed: %v", err)
+	}
+
+	// Downstream executes & succeeds, then worker-1 crashes before persisting tool_call_completed.
 	_ = svc.Execute(ctx, req)
 
-	// Lease expires; worker-2 takes over and recovers using unified ToolExecutor.
 	clk.Advance(15 * time.Second)
 	acq2, err := st.AcquireOrTakeoverLease(ctx, "worker-2", 10*time.Second)
 	if err != nil {
@@ -170,14 +196,14 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 	}
 
 	exec := recovery.NewExecutor(st, recovery.Config{
-		RetryPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 3},
+		RetryPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 3, DisableJitter: true},
 		LeaseTTL:    10 * time.Second,
 		Sleep:       func(context.Context, time.Duration) error { return nil },
 	})
 
 	req.WorkerID = "worker-2"
 	req.FencingToken = acq2.FencingToken
-	receipt, err := exec.ExecuteOrRecover(ctx, req, acq2.Events, svc)
+	receipt, err := exec.ExecuteOrRecover(ctx, req, svc)
 	if err != nil {
 		t.Fatalf("worker-2 recovery failed: %v", err)
 	}
@@ -191,9 +217,7 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 		WorkerID:     "worker-2",
 		FencingToken: acq2.FencingToken,
 		NextStatus:   &done,
-		Events: []store.NewEvent{
-			{EventType: domain.EventRunCompleted, StepName: "finish"},
-		},
+		Events:       []store.NewEvent{{EventType: domain.EventRunCompleted, StepName: "finish"}},
 	}); err != nil {
 		t.Fatalf("complete run failed: %v", err)
 	}
@@ -207,6 +231,9 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 	}
 
 	evs, _ := st.ListEvents(ctx, run.ID)
+	if countEventType(evs, domain.EventToolCallCompleted) != 1 {
+		t.Fatalf("expected 1 tool_call_completed event, got %d", countEventType(evs, domain.EventToolCallCompleted))
+	}
 	var sawW1Lease, sawW2Lease bool
 	for _, ev := range evs {
 		if ev.EventType == domain.EventLeaseAcquired && ev.WorkerID == "worker-1" && ev.FencingToken == 1 {
@@ -221,25 +248,265 @@ func TestCrashRecovery_IdempotentTicketTool(t *testing.T) {
 	}
 }
 
-func TestOwnershipFencing_LateWorkerRejected(t *testing.T) {
+func TestToolClaim_ConcurrentOrDuplicateCallsExecuteOnce(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 30*time.Second)
+
+	svc := &simulatedTicketService{ticketsByIdem: make(map[string]string)}
+	exec := recovery.NewExecutor(st, recovery.DefaultConfig())
+
+	req := recovery.ToolRequest{
+		RunID:          run.ID,
+		WorkerID:       "worker-1",
+		FencingToken:   acq.FencingToken,
+		StepName:       "create_ticket",
+		ToolName:       "legacy_ticket_api",
+		Capability:     domain.ToolCapabilityQueryable,
+		IdempotencyKey: "shared-op-key",
+	}
+
+	r1, err := exec.ExecuteOrRecover(ctx, req, svc)
+	if err != nil {
+		t.Fatalf("first call failed: %v", err)
+	}
+	// Second call sharing same operation key must reuse persisted receipt without calling driver.Execute.
+	r2, err := exec.ExecuteOrRecover(ctx, req, svc)
+	if err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+
+	if r1["ticket_id"] != "TKT-NON-IDEM" || r2["ticket_id"] != "TKT-NON-IDEM" {
+		t.Fatalf("unexpected receipts: r1=%v r2=%v", r1, r2)
+	}
+	if svc.createdCount != 1 || svc.executeCalls != 1 {
+		t.Fatalf("expected downstream execute once, got created=%d executeCalls=%d", svc.createdCount, svc.executeCalls)
+	}
+	evs, _ := st.ListEvents(ctx, run.ID)
+	if countEventType(evs, domain.EventToolCallStarted) != 1 {
+		t.Fatalf("expected 1 tool_call_started, got %d", countEventType(evs, domain.EventToolCallStarted))
+	}
+	if countEventType(evs, domain.EventToolCallCompleted) != 1 {
+		t.Fatalf("expected 1 tool_call_completed, got %d", countEventType(evs, domain.EventToolCallCompleted))
+	}
+}
+
+func TestWorkerPool_LeaseLostCancelsHandlerContext(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock()
 	st := memory.New(clk.Now)
 
+	_, _, err := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enteredHandler := make(chan struct{})
+	takeoverDone := make(chan struct{})
+	svc := &simulatedTicketService{ticketsByIdem: make(map[string]string)}
+	var handlerCtxErr error
+
+	pool := worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
+		close(enteredHandler)
+		<-takeoverDone
+		// Wait for heartbeat to observe ErrLeaseLost and cancel execCtx.
+		select {
+		case <-execCtx.Done():
+			handlerCtxErr = execCtx.Err()
+		case <-time.After(time.Second):
+			return errors.New("timed out waiting for lease-loss context cancellation")
+		}
+		// Any downstream call using cancelled execCtx must not execute.
+		exec := recovery.NewExecutor(s, recovery.DefaultConfig())
+		_, _ = exec.ExecuteOrRecover(execCtx, recovery.ToolRequest{
+			RunID:          acq.Run.ID,
+			WorkerID:       workerID,
+			FencingToken:   acq.FencingToken,
+			StepName:       "post_loss_step",
+			ToolName:       "ticket_api",
+			Capability:     domain.ToolCapabilityIdempotent,
+			IdempotencyKey: "post-loss-key",
+		}, svc)
+		return handlerCtxErr
+	}, worker.Config{
+		LeaseTTL:      50 * time.Millisecond,
+		RenewInterval: 10 * time.Millisecond,
+	})
+
+	stepDone := make(chan error, 1)
+	go func() {
+		_, err := pool.StepOnce(ctx, "worker-old")
+		stepDone <- err
+	}()
+
+	<-enteredHandler
+	clk.Advance(100 * time.Millisecond)
+	if _, err := st.AcquireOrTakeoverLease(ctx, "worker-new", 10*time.Second); err != nil {
+		t.Fatalf("worker-new takeover failed: %v", err)
+	}
+	close(takeoverDone)
+
+	if err := <-stepDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled handler, got %v", err)
+	}
+	if !errors.Is(handlerCtxErr, context.Canceled) {
+		t.Fatalf("expected execCtx cancelled on lease loss, got %v", handlerCtxErr)
+	}
+	if svc.executeCalls != 0 {
+		t.Fatalf("expected 0 tool executions after lease loss cancellation, got %d", svc.executeCalls)
+	}
+}
+
+func TestRecovery_UsesPersistedToolCapabilityAndIgnoresLookupErr(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := memory.New(clk.Now)
+
+	run, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	acq1, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 10*time.Second)
+
+	// Persist started intent as OPAQUE, then simulate takeover where caller mistakenly passes IDEMPOTENT.
+	if _, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID:          run.ID,
+		WorkerID:       "worker-1",
+		FencingToken:   acq1.FencingToken,
+		StepName:       "step_opaque",
+		ToolName:       "persisted_opaque_api",
+		Capability:     domain.ToolCapabilityOpaque,
+		IdempotencyKey: "op-opaque",
+		Payload:        json.RawMessage(`{"tool_name":"persisted_opaque_api"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(15 * time.Second)
+	acq2, _ := st.AcquireOrTakeoverLease(ctx, "worker-2", 10*time.Second)
+
+	svc := &simulatedTicketService{ticketsByIdem: make(map[string]string)}
+	exec := recovery.NewExecutor(st, recovery.DefaultConfig())
+	_, err := exec.ExecuteOrRecover(ctx, recovery.ToolRequest{
+		RunID:          run.ID,
+		WorkerID:       "worker-2",
+		FencingToken:   acq2.FencingToken,
+		StepName:       "step_opaque",
+		ToolName:       "wrong_caller_name",
+		Capability:     domain.ToolCapabilityIdempotent, // Mismatched caller capability; must obey persisted OPAQUE!
+		IdempotencyKey: "op-opaque",
+	}, svc)
+	if !errors.Is(err, domain.ErrNeedsReconciliation) {
+		t.Fatalf("expected ErrNeedsReconciliation honoring persisted opaque capability, got %v", err)
+	}
+	if svc.executeCalls != 0 {
+		t.Fatalf("expected 0 retries when persisted capability is opaque, got %d", svc.executeCalls)
+	}
+
+	// Subtest: queryable driver returning BOTH LookupStatusConfirmedAbsent AND non-nil Err must NOT re-send.
+	run2, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th2", TraceID: "tr2"})
+	acq3, _ := st.AcquireOrTakeoverLease(ctx, "worker-3", 30*time.Second)
+	svc2 := &simulatedTicketService{
+		ticketsByIdem:   make(map[string]string),
+		return5xx:       true,
+		lookupErr:       errors.New("lookup transport error"),
+		forceLookupStat: recovery.LookupStatusConfirmedAbsent,
+	}
+	exec2 := recovery.NewExecutor(st, recovery.Config{
+		ReconcileMaxChecks:  2,
+		ReconcilePollPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 2, DisableJitter: true},
+		LeaseTTL:            30 * time.Second,
+		Sleep:               func(context.Context, time.Duration) error { return nil },
+	})
+	_, err = exec2.ExecuteOrRecover(ctx, recovery.ToolRequest{
+		RunID:          run2.ID,
+		WorkerID:       "worker-3",
+		FencingToken:   acq3.FencingToken,
+		StepName:       "queryable_step",
+		ToolName:       "legacy_api",
+		Capability:     domain.ToolCapabilityQueryable,
+		IdempotencyKey: "op-query-err",
+	}, svc2)
+	if !errors.Is(err, domain.ErrNeedsReconciliation) {
+		t.Fatalf("expected ErrNeedsReconciliation when lookup returns error, got %v", err)
+	}
+	if svc2.executeCalls != 1 {
+		t.Fatalf("must not re-send when lookup returned Err alongside ConfirmedAbsent; executeCalls=%d", svc2.executeCalls)
+	}
+}
+
+func TestSanitization_StoreBoundaryEnforcesAllowlistAndRedaction(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+
 	run, _, err := st.CreateRun(ctx, store.CreateRunInput{
-		TenantID: "t1", ThreadID: "th1", TraceID: "tr1",
+		TenantID:     "t1",
+		ThreadID:     "th1",
+		TraceID:      "tr1",
+		InputPayload: json.RawMessage(`{"query":"hello","api_key":"secret-123","nested":{"authorization":"Bearer topsecret"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(run.InputPayload), "secret-123") || strings.Contains(string(run.InputPayload), "topsecret") {
+		t.Fatalf("input payload was not redacted at store boundary: %s", run.InputPayload)
+	}
+
+	acq, _ := st.AcquireOrTakeoverLease(ctx, "worker-1", 30*time.Second)
+	failed := domain.RunStatusFailed
+	_, err = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "worker-1",
+		FencingToken: acq.FencingToken,
+		NextStatus:   &failed,
+		ErrorMessage: "upstream failed with Bearer abc.def.ghi and sk-1234567890abcdef",
+		Checkpoint: &store.NewCheckpoint{
+			StepName:      "step1",
+			StateSnapshot: json.RawMessage(`{"token":"raw-jwt","safe":"ok"}`),
+			PendingWrites: json.RawMessage(`[{"secret":"p-secret","step":"s1"}]`),
+		},
+		Events: []store.NewEvent{
+			{
+				EventType:      domain.EventToolCallFailed,
+				StepName:       "step1",
+				IdempotencyKey: "k1",
+				ToolCapability: domain.ToolCapabilityIdempotent,
+				Payload:        json.RawMessage(`{"tool_name":"t","error":"Bearer mysecret","unlisted_field":"must_be_dropped"}`),
+			},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Worker A acquires lease (token=1), then pauses.
+	gotRun, _ := st.GetRun(ctx, run.ID)
+	if strings.Contains(gotRun.ErrorMessage, "abc.def.ghi") || strings.Contains(gotRun.ErrorMessage, "sk-1234567890abcdef") {
+		t.Fatalf("error message leaked credentials: %s", gotRun.ErrorMessage)
+	}
+	evs, _ := st.ListEvents(ctx, run.ID)
+	lastEv := evs[len(evs)-1]
+	if strings.Contains(string(lastEv.Payload), "unlisted_field") || strings.Contains(string(lastEv.Payload), "mysecret") {
+		t.Fatalf("event payload bypassed allowlist or redaction: %s", lastEv.Payload)
+	}
+	ckpts, _ := st.ListCheckpoints(ctx, run.ID)
+	if strings.Contains(string(ckpts[0].StateSnapshot), "raw-jwt") || strings.Contains(string(ckpts[0].PendingWrites), "p-secret") {
+		t.Fatalf("checkpoint leaked secrets: snap=%s pw=%s", ckpts[0].StateSnapshot, ckpts[0].PendingWrites)
+	}
+}
+
+func TestOwnershipFencing_LateWorkerRejected(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := memory.New(clk.Now)
+
+	run, _, err := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	acqA, err := st.AcquireOrTakeoverLease(ctx, "worker-A", 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Lease expires -> Worker B takes over (token=2).
 	clk.Advance(15 * time.Second)
 	acqB, err := st.AcquireOrTakeoverLease(ctx, "worker-B", 10*time.Second)
 	if err != nil {
@@ -249,7 +516,6 @@ func TestOwnershipFencing_LateWorkerRejected(t *testing.T) {
 	eventsBeforeLateCommit, _ := st.ListEvents(ctx, run.ID)
 	ckptsBeforeLateCommit, _ := st.ListCheckpoints(ctx, run.ID)
 
-	// Worker A wakes up and attempts a late commit with stale token=1.
 	_, err = st.CommitTransaction(ctx, store.CommitRequest{
 		RunID:        run.ID,
 		WorkerID:     "worker-A",
@@ -258,9 +524,7 @@ func TestOwnershipFencing_LateWorkerRejected(t *testing.T) {
 			StepName:      "stale_step",
 			StateSnapshot: json.RawMessage(`{"stale":true}`),
 		},
-		Events: []store.NewEvent{
-			{EventType: domain.EventStepStarted, StepName: "stale_step"},
-		},
+		Events: []store.NewEvent{{EventType: domain.EventStepStarted, StepName: "stale_step"}},
 	})
 	if !errors.Is(err, domain.ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost for late worker A, got %v", err)
@@ -275,14 +539,11 @@ func TestOwnershipFencing_LateWorkerRejected(t *testing.T) {
 		t.Fatalf("expected 0 new checkpoints from late worker A, got +%d", len(ckptsAfter)-len(ckptsBeforeLateCommit))
 	}
 
-	// Worker B can still commit cleanly with token=2.
 	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
 		RunID:        run.ID,
 		WorkerID:     "worker-B",
 		FencingToken: acqB.FencingToken,
-		Events: []store.NewEvent{
-			{EventType: domain.EventStepStarted, StepName: "valid_step"},
-		},
+		Events:       []store.NewEvent{{EventType: domain.EventStepStarted, StepName: "valid_step"}},
 	}); err != nil {
 		t.Fatalf("expected worker B commit to succeed, got %v", err)
 	}
@@ -308,7 +569,6 @@ func TestLeaseRenewal_PreventsPrematureTakeover(t *testing.T) {
 		t.Fatalf("renew lease failed: %v", err)
 	}
 
-	// Advance 4s (12s since start, but 4s since renewal -> still valid!).
 	clk.Advance(4 * time.Second)
 	if _, err := st.AcquireOrTakeoverLease(ctx, "worker-B", 10*time.Second); !errors.Is(err, domain.ErrNoRunnableWork) {
 		t.Fatalf("expected ErrNoRunnableWork while worker-A lease is renewed, got %v", err)
@@ -332,13 +592,13 @@ func TestQueryableTool_DelayedReceiptNoDuplicate(t *testing.T) {
 
 	svc := &simulatedTicketService{
 		ticketsByIdem: make(map[string]string),
-		return5xx:     true, // Ticket created downstream, then HTTP 502 returned.
-		emptyLookups:  1,    // First lookup hits propagation lag -> empty, second finds receipt!
+		return5xx:     true,
+		emptyLookups:  1,
 	}
 
 	exec := recovery.NewExecutor(st, recovery.Config{
 		ReconcileMaxChecks:  3,
-		ReconcilePollPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 3},
+		ReconcilePollPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 3, DisableJitter: true},
 		LeaseTTL:            30 * time.Second,
 		Sleep:               func(context.Context, time.Duration) error { return nil },
 	})
@@ -351,18 +611,38 @@ func TestQueryableTool_DelayedReceiptNoDuplicate(t *testing.T) {
 		ToolName:       "legacy_ticket_api",
 		Capability:     domain.ToolCapabilityQueryable,
 		IdempotencyKey: "biz-ref-100",
-	}, acq.Events, svc)
+	}, svc)
 	if err != nil {
 		t.Fatalf("expected delayed receipt recovery to succeed, got %v", err)
 	}
 	if receipt["ticket_id"] != "TKT-NON-IDEM" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
+
+	done := domain.RunStatusCompleted
+	if _, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID:        run.ID,
+		WorkerID:     "worker-1",
+		FencingToken: acq.FencingToken,
+		NextStatus:   &done,
+		Events:       []store.NewEvent{{EventType: domain.EventRunCompleted, StepName: "finish"}},
+	}); err != nil {
+		t.Fatalf("complete run failed: %v", err)
+	}
+
 	if svc.createdCount != 1 {
 		t.Fatalf("expected downstream ticket creation count=1, got %d", svc.createdCount)
 	}
 	if svc.lookupCalls != 2 {
 		t.Fatalf("expected 2 lookup checks before receipt appeared, got %d", svc.lookupCalls)
+	}
+	evs, _ := st.ListEvents(ctx, run.ID)
+	if countEventType(evs, domain.EventToolCallCompleted) != 1 {
+		t.Fatalf("expected exactly 1 tool_call_completed event, got %d", countEventType(evs, domain.EventToolCallCompleted))
+	}
+	finalRun, _ := st.GetRun(ctx, run.ID)
+	if finalRun.Status != domain.RunStatusCompleted {
+		t.Fatalf("expected RunStatusCompleted, got %s", finalRun.Status)
 	}
 }
 
@@ -375,12 +655,12 @@ func TestQueryableTool_ExceedsDeadlineEntersNeedsReconciliation(t *testing.T) {
 	svc := &simulatedTicketService{
 		ticketsByIdem: make(map[string]string),
 		return5xx:     true,
-		emptyLookups:  99, // Never settles within polling budget.
+		emptyLookups:  99,
 	}
 
 	exec := recovery.NewExecutor(st, recovery.Config{
 		ReconcileMaxChecks:  2,
-		ReconcilePollPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 2},
+		ReconcilePollPolicy: retry.Policy{BaseDelay: 0, MaxDelay: 0, MaxAttempts: 2, DisableJitter: true},
 		LeaseTTL:            30 * time.Second,
 		Sleep:               func(context.Context, time.Duration) error { return nil },
 	})
@@ -393,7 +673,7 @@ func TestQueryableTool_ExceedsDeadlineEntersNeedsReconciliation(t *testing.T) {
 		ToolName:       "legacy_ticket_api",
 		Capability:     domain.ToolCapabilityQueryable,
 		IdempotencyKey: "biz-ref-101",
-	}, acq.Events, svc)
+	}, svc)
 	if !errors.Is(err, domain.ErrNeedsReconciliation) {
 		t.Fatalf("expected ErrNeedsReconciliation, got %v", err)
 	}
@@ -425,7 +705,7 @@ func TestOpaqueTool_EntersNeedsReconciliationWithoutRetry(t *testing.T) {
 		StepName:     "opaque_write",
 		ToolName:     "opaque_api",
 		Capability:   domain.ToolCapabilityOpaque,
-	}, acq.Events, svc)
+	}, svc)
 	if !errors.Is(err, domain.ErrNeedsReconciliation) {
 		t.Fatalf("expected ErrNeedsReconciliation, got %v", err)
 	}
@@ -471,19 +751,34 @@ func TestWorkerPool_GracefulShutdownAndExecution(t *testing.T) {
 	}
 }
 
-func TestRetryPolicy_ExponentialBackoffWithJitter(t *testing.T) {
-	p := retry.Policy{BaseDelay: 100 * time.Millisecond, MaxDelay: 500 * time.Millisecond}
-	if d := p.Delay(0, nil); d != 100*time.Millisecond {
+func TestRetryPolicy_ExponentialBackoffWithJitterAndDefaultRNG(t *testing.T) {
+	det := retry.Policy{BaseDelay: 100 * time.Millisecond, MaxDelay: 500 * time.Millisecond, DisableJitter: true}
+	if d := det.Delay(0, nil); d != 100*time.Millisecond {
 		t.Fatalf("attempt 0 expected 100ms, got %v", d)
 	}
-	if d := p.Delay(1, nil); d != 200*time.Millisecond {
+	if d := det.Delay(1, nil); d != 200*time.Millisecond {
 		t.Fatalf("attempt 1 expected 200ms, got %v", d)
 	}
-	if d := p.Delay(5, nil); d != 500*time.Millisecond {
+	if d := det.Delay(5, nil); d != 500*time.Millisecond {
 		t.Fatalf("attempt 5 expected capped 500ms, got %v", d)
 	}
 
+	// Default policy with nil RNG must apply full jitter via math/rand/v2 (not fixed constant).
+	def := retry.DefaultPolicy()
+	seen := make(map[time.Duration]struct{})
+	for i := 0; i < 20; i++ {
+		d := def.Delay(3, nil)
+		if d < 0 || d > 800*time.Millisecond {
+			t.Fatalf("default jittered delay out of bounds [0, 800ms]: %v", d)
+		}
+		seen[d] = struct{}{}
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected jittered delays with nil RNG, got constant values: %+v", seen)
+	}
+
 	rng := rand.New(rand.NewSource(42))
+	p := retry.Policy{BaseDelay: 100 * time.Millisecond, MaxDelay: 500 * time.Millisecond}
 	for i := 0; i < 20; i++ {
 		d := p.Delay(2, rng)
 		if d < 0 || d > 400*time.Millisecond {

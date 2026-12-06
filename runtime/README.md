@@ -14,8 +14,10 @@
    - 任务队列与 Worker Pool，抢占时在单条条件 `UPDATE` 中同时校验任务状态、租约到期与旧 `fencing_token`，支持信号监听与优雅退出（Graceful Shutdown）。
    - 同一 PostgreSQL 事务内先锁行或带所有权条件校验 `lease_owner` + `fencing_token`，再追加事件、更新状态与写入快照；校验失败整笔回滚（新增 0 事件、0 快照）。
 3. **统一工具能力决策与容错**：
-   - 同 Worker 重试与跨 Worker 接管恢复共用同一规则：纯读/LLM 调用对 HTTP 429 / 瞬时错误执行指数退避重试（Exponential Backoff + Jitter）；
-   - 外部副作用工具调用前持久化幂等键，遇到 5xx/超时或回执未落盘时：支持幂等则复用原键重试；仅支持查询则仅在下游确认原请求未生效时重发（暂时查空继续核对、超限入 `needs_reconciliation`）；均不支持则直接入 `needs_reconciliation`。
+   - **原子认领（`ClaimOrLoadToolCall` + 迁移 `0002`）**：在锁定 `runs` 行的事务内按 `(run_id, idempotency_key)` 认领或加载工具状态，仅首个认领者发起调用；恢复时强制依据已持久化的 `tool_call_started` 能力决策，查询报错一律视为结果未知。
+   - **丢租取消**：心跳检测到 `ErrLeaseLost` 时立即取消当前执行 `execCtx`，阻止旧 handler 继续发起外部调用。
+   - **存储边界脱敏**：`CreateRun` / `ClaimOrLoadToolCall` / `CommitTransaction` 写入口强制执行事件类型字段白名单与凭据脱敏。
+   - 同 Worker 重试与跨 Worker 接管恢复共用同一规则：纯读/LLM 调用对 HTTP 429 / 瞬时错误执行带并发安全抖动的指数退避重试；外部副作用工具按 `idempotent` / `queryable` / `opaque` 三路恢复。
 4. **Phase 1 前置组合故障验收**：
    - **强杀接管**：幂等工单创建成功但回执未落盘时 `kill -9` Worker，第二个 Worker 接管完成且下游仅 1 张工单、事件流还原交接过程；
    - **所有权 Fencing**：暂停 Worker A → Worker B 接管 → 恢复 Worker A，验证 A 迟到提交新增 0 条事件、0 个快照；

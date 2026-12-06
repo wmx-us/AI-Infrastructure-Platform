@@ -32,6 +32,39 @@ type LeaseAcquisition struct {
 	FencingToken int64
 }
 
+// ToolClaimStatus indicates the atomic outcome of claiming a tool call by (run_id, idempotency_key).
+type ToolClaimStatus string
+
+const (
+	// ToolClaimAcquired means this worker atomically persisted the first tool_call_started event and may execute the tool.
+	ToolClaimAcquired ToolClaimStatus = "acquired"
+	// ToolClaimAlreadyStarted means tool_call_started already exists without completion; caller must enter recovery using StartedEvent.
+	ToolClaimAlreadyStarted ToolClaimStatus = "already_started"
+	// ToolClaimCompleted means tool_call_completed already exists; caller must reuse Receipt without calling the tool.
+	ToolClaimCompleted ToolClaimStatus = "completed"
+)
+
+// ClaimToolCallRequest describes a side-effect tool operation to atomically claim or load.
+type ClaimToolCallRequest struct {
+	RunID          string
+	WorkerID       string
+	FencingToken   int64
+	StepName       string
+	ToolName       string
+	Capability     domain.ToolCapability
+	IdempotencyKey string
+	Payload        json.RawMessage
+	LeaseTTL       time.Duration
+}
+
+// ToolClaimResult captures the atomic claim/load result inside the Run row lock.
+type ToolClaimResult struct {
+	Status       ToolClaimStatus
+	StartedEvent *domain.Event
+	Receipt      map[string]any
+	LastEventSeq int64
+}
+
 // NewEvent defines an event to append inside an ownership-verified transaction.
 type NewEvent struct {
 	EventType      domain.EventType
@@ -81,8 +114,12 @@ type RunStore interface {
 	// RenewLease extends lease_expires_at only if workerID and fencingToken still own the running run.
 	RenewLease(ctx context.Context, runID, workerID string, fencingToken int64, leaseTTL time.Duration) error
 
+	// ClaimOrLoadToolCall locks the run row, verifies lease ownership, and atomically checks or inserts
+	// tool_call_started for (run_id, idempotency_key), preventing duplicate external tool executions.
+	ClaimOrLoadToolCall(ctx context.Context, req ClaimToolCallRequest) (*ToolClaimResult, error)
+
 	// CommitTransaction verifies ownership (SELECT ... FOR UPDATE / conditional check),
-	// appends events with monotonic seq, updates run state, and optionally writes a checkpoint.
+	// sanitizes and appends events with monotonic seq, updates run state, and optionally writes a checkpoint.
 	// If ownership fails, the entire transaction rolls back with zero persisted side effects.
 	CommitTransaction(ctx context.Context, req CommitRequest) (*CommitResult, error)
 

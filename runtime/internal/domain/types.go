@@ -5,7 +5,6 @@ package domain
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -124,54 +123,11 @@ var sensitiveKeyFragments = []string{
 	"apikey",
 	"authorization",
 	"bearer",
+	"cookie",
+	"credential",
+	"passwd",
 	"password",
+	"private_key",
 	"secret",
 	"token",
-}
-
-// RedactPayload returns a copy of a shallow/nested JSON object map with sensitive keys masked
-// before persistence into immutable event or checkpoint logs.
-func RedactPayload(raw map[string]any) json.RawMessage {
-	if raw == nil {
-		return json.RawMessage(`{}`)
-	}
-	sanitized := redactValue(raw)
-	encoded, err := json.Marshal(sanitized)
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return encoded
-}
-
-func redactValue(v any) any {
-	switch typed := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for k, val := range typed {
-			if isSensitiveKey(k) {
-				out[k] = "[REDACTED]"
-				continue
-			}
-			out[k] = redactValue(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactValue(item)
-		}
-		return out
-	default:
-		return v
-	}
-}
-
-func isSensitiveKey(key string) bool {
-	lower := strings.ToLower(key)
-	for _, frag := range sensitiveKeyFragments {
-		if strings.Contains(lower, frag) && lower != "fencing_token" {
-			return true
-		}
-	}
-	return false
 }

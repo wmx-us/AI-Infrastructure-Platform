@@ -1,5 +1,5 @@
 // Package worker implements the leased Worker Pool with heartbeat renewal,
-// atomic takeover, and graceful shutdown.
+// lease-loss execution context cancellation, atomic takeover, and graceful shutdown.
 package worker
 
 import (
@@ -13,18 +13,18 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 )
 
-// RunHandler executes a leased run using the provided acquisition context and store.
-// Handlers are expected to commit progress/completion through store.CommitTransaction
-// using acq.FencingToken.
+// RunHandler executes a leased run using the provided execution context, acquisition context,
+// and store. The execution context is cancelled immediately if the lease heartbeat detects
+// ErrLeaseLost.
 type RunHandler func(ctx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error
 
 // Config configures worker concurrency, polling, and lease heartbeat timings.
 type Config struct {
-	WorkerPrefix   string
-	Concurrency    int
-	LeaseTTL       time.Duration
-	RenewInterval  time.Duration
-	PollInterval   time.Duration
+	WorkerPrefix  string
+	Concurrency   int
+	LeaseTTL      time.Duration
+	RenewInterval time.Duration
+	PollInterval  time.Duration
 }
 
 // DefaultConfig returns sensible production defaults for the worker pool.
@@ -86,7 +86,8 @@ func (p *Pool) Run(ctx context.Context) error {
 }
 
 // StepOnce attempts a single lease acquisition and execution for one workerID.
-// Useful for deterministic tests and synchronous worker stepping.
+// A per-lease execution context is created and immediately cancelled if lease renewal
+// detects ownership loss.
 func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
 	acq, err := p.store.AcquireOrTakeoverLease(ctx, workerID, p.cfg.LeaseTTL)
 	if errors.Is(err, domain.ErrNoRunnableWork) {
@@ -96,7 +97,9 @@ func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
 		return false, err
 	}
 
-	hbCtx, stopHB := context.WithCancel(ctx)
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
 	go func() {
@@ -105,18 +108,20 @@ func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-hbCtx.Done():
+			case <-execCtx.Done():
 				return
 			case <-ticker.C:
-				if renewErr := p.store.RenewLease(hbCtx, acq.Run.ID, workerID, acq.FencingToken, p.cfg.LeaseTTL); errors.Is(renewErr, domain.ErrLeaseLost) {
+				renewErr := p.store.RenewLease(execCtx, acq.Run.ID, workerID, acq.FencingToken, p.cfg.LeaseTTL)
+				if errors.Is(renewErr, domain.ErrLeaseLost) || errors.Is(renewErr, domain.ErrNotFound) {
+					cancelExec()
 					return
 				}
 			}
 		}
 	}()
 
-	err = p.handler(ctx, workerID, acq, p.store)
-	stopHB()
+	err = p.handler(execCtx, workerID, acq, p.store)
+	cancelExec()
 	hbWG.Wait()
 	return true, err
 }

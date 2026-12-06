@@ -1,6 +1,5 @@
-// Package recovery implements the unified tool-execution and crash-takeover
-// decision engine per ADR-0003. Same-worker retries and post-takeover recoveries
-// follow the exact same capability rules to prevent duplicate side effects.
+// Package recovery implements atomic tool-call claiming and unified crash-takeover
+// decision logic per ADR-0003 and ADR-0005.
 package recovery
 
 import (
@@ -37,6 +36,7 @@ type ToolRequest struct {
 	ToolName       string
 	Capability     domain.ToolCapability
 	IdempotencyKey string
+	AuthRef        string
 	Args           map[string]any
 }
 
@@ -62,12 +62,12 @@ type ToolDriver interface {
 
 // Config configures retry/reconciliation deadlines and sleep behavior.
 type Config struct {
-	RetryPolicy            retry.Policy
-	ReconcileMaxChecks     int
-	ReconcilePollPolicy    retry.Policy
-	LeaseTTL               time.Duration
-	Sleep                  func(context.Context, time.Duration) error
-	RNG                    *rand.Rand
+	RetryPolicy         retry.Policy
+	ReconcileMaxChecks  int
+	ReconcilePollPolicy retry.Policy
+	LeaseTTL            time.Duration
+	Sleep               func(context.Context, time.Duration) error
+	RNG                 *rand.Rand
 }
 
 // DefaultConfig returns sensible production defaults.
@@ -81,7 +81,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Executor coordinates Intent-Before-Call persistence and unified 3-way recovery.
+// Executor coordinates atomic tool claiming and unified 3-way recovery.
 type Executor struct {
 	store store.RunStore
 	cfg   Config
@@ -104,47 +104,49 @@ func NewExecutor(s store.RunStore, cfg Config) *Executor {
 	return &Executor{store: s, cfg: cfg}
 }
 
-// ExecuteOrRecover executes a tool step or recovers an unfinished tool call from priorEvents.
-// Both in-worker transient failure retries and post-crash worker takeovers pass through this exact path.
-func (e *Executor) ExecuteOrRecover(
-	ctx context.Context,
-	req ToolRequest,
-	priorEvents []domain.Event,
-	driver ToolDriver,
-) (map[string]any, error) {
+// ExecuteOrRecover atomically claims or loads a tool call from the store and drives
+// execution or unified 3-way recovery.
+func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if req.IdempotencyKey == "" {
 		req.IdempotencyKey = fmt.Sprintf("%s:%s", req.RunID, req.StepName)
 	}
 
-	// Inspect prior event log for this step's idempotency_key.
-	started, completed, existingReceipt := inspectToolHistory(priorEvents, req.IdempotencyKey)
-	if completed {
-		return existingReceipt, nil
+	claimPayload := domain.RedactPayload(map[string]any{
+		"tool_name": req.ToolName,
+		"args":      req.Args,
+		"auth_ref":  req.AuthRef,
+	})
+
+	claim, err := e.store.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID:          req.RunID,
+		WorkerID:       req.WorkerID,
+		FencingToken:   req.FencingToken,
+		StepName:       req.StepName,
+		ToolName:       req.ToolName,
+		Capability:     req.Capability,
+		IdempotencyKey: req.IdempotencyKey,
+		Payload:        claimPayload,
+		LeaseTTL:       e.cfg.LeaseTTL,
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if !started {
-		// Intent-Before-Call: persist tool_call_started + idempotency_key BEFORE invoking external tool.
-		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
-			RunID:        req.RunID,
-			WorkerID:     req.WorkerID,
-			FencingToken: req.FencingToken,
-			LeaseTTL:     e.cfg.LeaseTTL,
-			Events: []store.NewEvent{
-				{
-					EventType:      domain.EventToolCallStarted,
-					StepName:       req.StepName,
-					IdempotencyKey: req.IdempotencyKey,
-					ToolCapability: req.Capability,
-					Payload: domain.RedactPayload(map[string]any{
-						"tool_name": req.ToolName,
-						"args":      req.Args,
-					}),
-				},
-			},
-		}); err != nil {
+	switch claim.Status {
+	case store.ToolClaimCompleted:
+		return claim.Receipt, nil
+
+	case store.ToolClaimAlreadyStarted:
+		// Always recover using the persisted tool_call_started intent rather than caller overrides.
+		req = restoreRequestFromStartedEvent(req, claim.StartedEvent)
+
+	case store.ToolClaimAcquired:
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
 		outcome := driver.Execute(ctx, req)
 		if outcome.Err == nil && !outcome.Ambiguous {
 			return e.persistSuccess(ctx, req, outcome.Receipt)
@@ -154,9 +156,8 @@ func (e *Executor) ExecuteOrRecover(
 		}
 	}
 
-	// Either we crashed after tool_call_started (started == true, !completed),
-	// OR the initial Execute returned an ambiguous failure (5xx / timeout).
-	// Unified 3-way capability decision applies identically to both cases.
+	// Unified 3-way capability decision applies identically to both in-worker ambiguous failures
+	// and post-takeover already-started tool calls.
 	switch req.Capability {
 	case domain.ToolCapabilityIdempotent:
 		return e.recoverIdempotent(ctx, req, driver)
@@ -171,6 +172,9 @@ func (e *Executor) ExecuteOrRecover(
 
 func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
 	for attempt := 0; attempt < e.cfg.RetryPolicy.MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
 			RunID:        req.RunID,
 			WorkerID:     req.WorkerID,
@@ -183,8 +187,9 @@ func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, drive
 					IdempotencyKey: req.IdempotencyKey,
 					ToolCapability: req.Capability,
 					Payload: domain.RedactPayload(map[string]any{
-						"strategy": "idempotent_retry",
-						"attempt":  attempt + 1,
+						"strategy":  "idempotent_retry",
+						"attempt":   attempt + 1,
+						"tool_name": req.ToolName,
 					}),
 				},
 			},
@@ -192,6 +197,9 @@ func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, drive
 			return nil, err
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		outcome := driver.Execute(ctx, req)
 		if outcome.Err == nil && !outcome.Ambiguous {
 			return e.persistSuccess(ctx, req, outcome.Receipt)
@@ -211,6 +219,9 @@ func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, drive
 
 func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver ToolDriver) (map[string]any, error) {
 	for check := 0; check < e.cfg.ReconcileMaxChecks; check++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := e.store.CommitTransaction(ctx, store.CommitRequest{
 			RunID:        req.RunID,
 			WorkerID:     req.WorkerID,
@@ -223,8 +234,9 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 					IdempotencyKey: req.IdempotencyKey,
 					ToolCapability: req.Capability,
 					Payload: domain.RedactPayload(map[string]any{
-						"strategy": "queryable_lookup",
-						"check":    check + 1,
+						"strategy":  "queryable_lookup",
+						"check":     check + 1,
+						"tool_name": req.ToolName,
 					}),
 				},
 			},
@@ -232,24 +244,28 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 			return nil, err
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lookup := driver.Lookup(ctx, req)
-		switch lookup.Status {
-		case LookupStatusConfirmedApplied:
-			return e.persistSuccess(ctx, req, lookup.Receipt)
+		// Any lookup error forces unknown outcome; never trust Status when Err != nil.
+		if lookup.Err == nil {
+			switch lookup.Status {
+			case LookupStatusConfirmedApplied:
+				return e.persistSuccess(ctx, req, lookup.Receipt)
 
-		case LookupStatusConfirmedAbsent:
-			// Only safe to re-send when downstream definitively confirms original request did not apply.
-			outcome := driver.Execute(ctx, req)
-			if outcome.Err == nil && !outcome.Ambiguous {
-				return e.persistSuccess(ctx, req, outcome.Receipt)
+			case LookupStatusConfirmedAbsent:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				outcome := driver.Execute(ctx, req)
+				if outcome.Err == nil && !outcome.Ambiguous {
+					return e.persistSuccess(ctx, req, outcome.Receipt)
+				}
+				if outcome.Err != nil && !outcome.Ambiguous {
+					return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
+				}
 			}
-			if outcome.Err != nil && !outcome.Ambiguous {
-				return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
-			}
-			// Ambiguous again: continue lookup loop rather than blindly re-sending.
-
-		case LookupStatusPendingOrUnknown:
-			// Receipt propagation lag or transient lookup error: keep polling until deadline.
 		}
 
 		if check+1 < e.cfg.ReconcileMaxChecks {
@@ -274,7 +290,10 @@ func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt 
 				StepName:       req.StepName,
 				IdempotencyKey: req.IdempotencyKey,
 				ToolCapability: req.Capability,
-				Payload:        domain.RedactPayload(map[string]any{"receipt": receipt}),
+				Payload: domain.RedactPayload(map[string]any{
+					"tool_name": req.ToolName,
+					"receipt":   receipt,
+				}),
 			},
 		},
 	})
@@ -286,24 +305,28 @@ func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt 
 
 func (e *Executor) persistDefiniteFailure(ctx context.Context, req ToolRequest, toolErr error) error {
 	failedStatus := domain.RunStatusFailed
+	safeErr := domain.SanitizeErrorMessage(toolErr.Error())
 	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
 		RunID:        req.RunID,
 		WorkerID:     req.WorkerID,
 		FencingToken: req.FencingToken,
 		NextStatus:   &failedStatus,
-		ErrorMessage: toolErr.Error(),
+		ErrorMessage: safeErr,
 		Events: []store.NewEvent{
 			{
 				EventType:      domain.EventToolCallFailed,
 				StepName:       req.StepName,
 				IdempotencyKey: req.IdempotencyKey,
 				ToolCapability: req.Capability,
-				Payload:        domain.RedactPayload(map[string]any{"error": toolErr.Error()}),
+				Payload: domain.RedactPayload(map[string]any{
+					"tool_name": req.ToolName,
+					"error":     safeErr,
+				}),
 			},
 			{
 				EventType: domain.EventRunFailed,
 				StepName:  req.StepName,
-				Payload:   domain.RedactPayload(map[string]any{"error": toolErr.Error()}),
+				Payload:   domain.RedactPayload(map[string]any{"error": safeErr}),
 			},
 		},
 	})
@@ -327,7 +350,11 @@ func (e *Executor) enterNeedsReconciliation(ctx context.Context, req ToolRequest
 				StepName:       req.StepName,
 				IdempotencyKey: req.IdempotencyKey,
 				ToolCapability: req.Capability,
-				Payload:        domain.RedactPayload(map[string]any{"reason": reason}),
+				Payload: domain.RedactPayload(map[string]any{
+					"reason":    reason,
+					"tool_name": req.ToolName,
+					"step_name": req.StepName,
+				}),
 			},
 		},
 	})
@@ -337,26 +364,34 @@ func (e *Executor) enterNeedsReconciliation(ctx context.Context, req ToolRequest
 	return errors.Join(domain.ErrNeedsReconciliation, errors.New(reason))
 }
 
-func inspectToolHistory(events []domain.Event, idempotencyKey string) (started bool, completed bool, receipt map[string]any) {
-	for _, ev := range events {
-		if ev.IdempotencyKey != idempotencyKey {
-			continue
+func restoreRequestFromStartedEvent(req ToolRequest, started *domain.Event) ToolRequest {
+	if started == nil {
+		return req
+	}
+	req.Capability = started.ToolCapability
+	if started.IdempotencyKey != "" {
+		req.IdempotencyKey = started.IdempotencyKey
+	}
+	if started.StepName != "" {
+		req.StepName = started.StepName
+	}
+	var meta struct {
+		ToolName string         `json:"tool_name"`
+		Args     map[string]any `json:"args"`
+		AuthRef  string         `json:"auth_ref"`
+	}
+	if err := json.Unmarshal(started.Payload, &meta); err == nil {
+		if meta.ToolName != "" {
+			req.ToolName = meta.ToolName
 		}
-		switch ev.EventType {
-		case domain.EventToolCallStarted:
-			started = true
-		case domain.EventToolCallCompleted:
-			completed = true
-			var wrapper struct {
-				Receipt map[string]any `json:"receipt"`
-			}
-			if err := json.Unmarshal(ev.Payload, &wrapper); err == nil {
-				receipt = wrapper.Receipt
-			}
-			return true, true, receipt
+		if meta.Args != nil {
+			req.Args = meta.Args
+		}
+		if meta.AuthRef != "" {
+			req.AuthRef = meta.AuthRef
 		}
 	}
-	return started, false, nil
+	return req
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

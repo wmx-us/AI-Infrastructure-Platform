@@ -5,6 +5,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -59,10 +60,7 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 
 	now := s.now()
 	runID := s.nextID("run")
-	input := in.InputPayload
-	if len(input) == 0 {
-		input = json.RawMessage(`{}`)
-	}
+	sanitizedInput := domain.SanitizeJSONObject(in.InputPayload)
 
 	run := domain.Run{
 		ID:                     runID,
@@ -78,7 +76,7 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 		ModelID:                in.ModelID,
 		PromptVersion:          in.PromptVersion,
 		PricingVersion:         in.PricingVersion,
-		InputPayload:           append(json.RawMessage(nil), input...),
+		InputPayload:           sanitizedInput,
 		CreatedAt:              now,
 		UpdatedAt:              now,
 	}
@@ -110,14 +108,12 @@ func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, lease
 	now := s.now()
 	for _, runID := range s.runOrder {
 		run := s.runs[runID]
-		// Candidate check matching ADR-0003: queued OR running with expired lease.
 		eligible := run.Status == domain.RunStatusQueued ||
 			(run.Status == domain.RunStatusRunning && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.Before(now))
 		if !eligible {
 			continue
 		}
 
-		// Atomic CAS equivalent: verify status, lease expiration, and expected fencing_token.
 		expectedToken := run.FencingToken
 		if run.FencingToken != expectedToken {
 			continue
@@ -139,8 +135,11 @@ func (s *Store) AcquireOrTakeoverLease(_ context.Context, workerID string, lease
 			EventType:    domain.EventLeaseAcquired,
 			WorkerID:     workerID,
 			FencingToken: run.FencingToken,
-			Payload:      domain.RedactPayload(map[string]any{"lease_expires_at": expiresAt.UTC().Format(time.RFC3339Nano)}),
-			CreatedAt:    now,
+			Payload: domain.SanitizeEventPayload(
+				domain.EventLeaseAcquired,
+				domain.RedactPayload(map[string]any{"lease_expires_at": expiresAt.UTC().Format(time.RFC3339Nano)}),
+			),
+			CreatedAt: now,
 		}
 		s.events[runID] = append(s.events[runID], ev)
 
@@ -185,6 +184,83 @@ func (s *Store) RenewLease(_ context.Context, runID, workerID string, fencingTok
 	return nil
 }
 
+func (s *Store) ClaimOrLoadToolCall(_ context.Context, req store.ClaimToolCallRequest) (*store.ToolClaimResult, error) {
+	if req.IdempotencyKey == "" {
+		return nil, errors.New("tool claim requires non-empty idempotency_key")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run, ok := s.runs[req.RunID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	if run.Status != domain.RunStatusRunning || run.LeaseOwner != req.WorkerID || run.FencingToken != req.FencingToken {
+		return nil, domain.ErrLeaseLost
+	}
+
+	var startedEv *domain.Event
+	for i := range s.events[req.RunID] {
+		ev := s.events[req.RunID][i]
+		if ev.IdempotencyKey != req.IdempotencyKey {
+			continue
+		}
+		if ev.EventType == domain.EventToolCallCompleted {
+			return &store.ToolClaimResult{
+				Status:       store.ToolClaimCompleted,
+				StartedEvent: startedEv,
+				Receipt:      extractReceipt(ev.Payload),
+				LastEventSeq: run.LastEventSeq,
+			}, nil
+		}
+		if ev.EventType == domain.EventToolCallStarted && startedEv == nil {
+			evCopy := ev
+			startedEv = &evCopy
+		}
+	}
+
+	if startedEv != nil {
+		return &store.ToolClaimResult{
+			Status:       store.ToolClaimAlreadyStarted,
+			StartedEvent: startedEv,
+			LastEventSeq: run.LastEventSeq,
+		}, nil
+	}
+
+	now := s.now()
+	nextSeq := run.LastEventSeq + 1
+	sanitizedPayload := domain.SanitizeEventPayload(domain.EventToolCallStarted, req.Payload)
+	ev := domain.Event{
+		ID:             s.seqGen.Add(1),
+		RunID:          req.RunID,
+		Seq:            nextSeq,
+		EventType:      domain.EventToolCallStarted,
+		StepName:       req.StepName,
+		WorkerID:       req.WorkerID,
+		FencingToken:   req.FencingToken,
+		IdempotencyKey: req.IdempotencyKey,
+		ToolCapability: req.Capability,
+		Payload:        sanitizedPayload,
+		CreatedAt:      now,
+	}
+
+	s.events[req.RunID] = append(s.events[req.RunID], ev)
+	run.LastEventSeq = nextSeq
+	run.UpdatedAt = now
+	if req.LeaseTTL > 0 {
+		exp := now.Add(req.LeaseTTL)
+		run.LeaseExpiresAt = &exp
+	}
+	s.runs[req.RunID] = run
+
+	return &store.ToolClaimResult{
+		Status:       store.ToolClaimAcquired,
+		StartedEvent: &ev,
+		LastEventSeq: nextSeq,
+	}, nil
+}
+
 func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*store.CommitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,7 +270,6 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 		return nil, domain.ErrNotFound
 	}
 
-	// Ownership verification inside the transaction lock: must match running + owner + fencing_token.
 	if run.Status != domain.RunStatusRunning || run.LeaseOwner != req.WorkerID || run.FencingToken != req.FencingToken {
 		return nil, domain.ErrLeaseLost
 	}
@@ -203,11 +278,14 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 	nextSeq := run.LastEventSeq
 	appended := make([]domain.Event, 0, len(req.Events))
 	for _, evIn := range req.Events {
-		nextSeq++
-		payload := evIn.Payload
-		if len(payload) == 0 {
-			payload = json.RawMessage(`{}`)
+		// Enforce unique tool_call_started / tool_call_completed per (run_id, idempotency_key) matching migration 0002.
+		if evIn.IdempotencyKey != "" && (evIn.EventType == domain.EventToolCallStarted || evIn.EventType == domain.EventToolCallCompleted) {
+			if hasToolEvent(s.events[req.RunID], evIn.IdempotencyKey, evIn.EventType) || hasToolEvent(appended, evIn.IdempotencyKey, evIn.EventType) {
+				return nil, fmt.Errorf("duplicate %s for idempotency_key %q", evIn.EventType, evIn.IdempotencyKey)
+			}
 		}
+
+		nextSeq++
 		ev := domain.Event{
 			ID:             s.seqGen.Add(1),
 			RunID:          req.RunID,
@@ -218,7 +296,7 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 			FencingToken:   req.FencingToken,
 			IdempotencyKey: evIn.IdempotencyKey,
 			ToolCapability: evIn.ToolCapability,
-			Payload:        append(json.RawMessage(nil), payload...),
+			Payload:        domain.SanitizeEventPayload(evIn.EventType, evIn.Payload),
 			CreatedAt:      now,
 		}
 		appended = append(appended, ev)
@@ -230,22 +308,17 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 		if ckptID == "" {
 			ckptID = s.nextID("ckpt")
 		}
-		pw := req.Checkpoint.PendingWrites
-		if len(pw) == 0 {
-			pw = json.RawMessage(`[]`)
-		}
 		ckpt := domain.Checkpoint{
 			ID:                 ckptID,
 			RunID:              req.RunID,
 			ThreadID:           run.ThreadID,
 			StepName:           req.Checkpoint.StepName,
 			CoveredEventSeq:    nextSeq,
-			StateSnapshot:      append(json.RawMessage(nil), req.Checkpoint.StateSnapshot...),
-			PendingWrites:      append(json.RawMessage(nil), pw...),
+			StateSnapshot:      domain.SanitizeJSONObject(req.Checkpoint.StateSnapshot),
+			PendingWrites:      domain.SanitizePendingWrites(req.Checkpoint.PendingWrites),
 			ParentCheckpointID: req.Checkpoint.ParentCheckpointID,
 			CreatedAt:          now,
 		}
-		// Enforce UNIQUE (run_id, covered_event_seq)
 		for _, existing := range s.checkpoints[req.RunID] {
 			if existing.CoveredEventSeq == ckpt.CoveredEventSeq {
 				return nil, fmt.Errorf("duplicate checkpoint covered_event_seq %d", ckpt.CoveredEventSeq)
@@ -254,7 +327,6 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 		savedCkpt = &ckpt
 	}
 
-	// Commit everything atomically after all validations pass.
 	s.events[req.RunID] = append(s.events[req.RunID], appended...)
 	if savedCkpt != nil {
 		s.checkpoints[req.RunID] = append(s.checkpoints[req.RunID], *savedCkpt)
@@ -267,10 +339,10 @@ func (s *Store) CommitTransaction(_ context.Context, req store.CommitRequest) (*
 		run.LeaseExpiresAt = &exp
 	}
 	if len(req.OutputPayload) > 0 {
-		run.OutputPayload = append(json.RawMessage(nil), req.OutputPayload...)
+		run.OutputPayload = domain.SanitizeJSONObject(req.OutputPayload)
 	}
 	if req.ErrorMessage != "" {
-		run.ErrorMessage = req.ErrorMessage
+		run.ErrorMessage = domain.SanitizeErrorMessage(req.ErrorMessage)
 	}
 	if req.NextStatus != nil {
 		run.Status = *req.NextStatus
@@ -329,6 +401,25 @@ func (s *Store) ListCheckpoints(_ context.Context, runID string) ([]domain.Check
 	copy(out, ckpts)
 	sort.Slice(out, func(i, j int) bool { return out[i].CoveredEventSeq < out[j].CoveredEventSeq })
 	return out, nil
+}
+
+func hasToolEvent(evs []domain.Event, key string, evType domain.EventType) bool {
+	for _, ev := range evs {
+		if ev.IdempotencyKey == key && ev.EventType == evType {
+			return true
+		}
+	}
+	return false
+}
+
+func extractReceipt(payload json.RawMessage) map[string]any {
+	var wrapper struct {
+		Receipt map[string]any `json:"receipt"`
+	}
+	if err := json.Unmarshal(payload, &wrapper); err == nil {
+		return wrapper.Receipt
+	}
+	return nil
 }
 
 func cloneRun(r domain.Run) domain.Run {

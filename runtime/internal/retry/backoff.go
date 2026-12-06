@@ -4,14 +4,16 @@ package retry
 
 import (
 	"math/rand"
+	randv2 "math/rand/v2"
 	"time"
 )
 
 // Policy configures exponential backoff timing bounds.
 type Policy struct {
-	BaseDelay   time.Duration
-	MaxDelay    time.Duration
-	MaxAttempts int
+	BaseDelay     time.Duration
+	MaxDelay      time.Duration
+	MaxAttempts   int
+	DisableJitter bool
 }
 
 // DefaultPolicy returns sensible defaults for runtime retry and reconciliation loops.
@@ -24,7 +26,7 @@ func DefaultPolicy() Policy {
 }
 
 // Delay computes full-jitter backoff for zero-based attempt index.
-// If rng is nil, deterministic non-jittered capped exponential delay is returned.
+// When rng is nil and DisableJitter is false, concurrency-safe math/rand/v2 is used by default.
 func (p Policy) Delay(attempt int, rng *rand.Rand) time.Duration {
 	base := p.BaseDelay
 	if base <= 0 {
@@ -49,8 +51,11 @@ func (p Policy) Delay(attempt int, rng *rand.Rand) time.Duration {
 	if delay > maxD {
 		delay = maxD
 	}
-	if rng == nil || delay <= 0 {
+	if p.DisableJitter || delay <= 0 {
 		return delay
 	}
-	return time.Duration(rng.Int63n(int64(delay) + 1))
+	if rng != nil {
+		return time.Duration(rng.Int63n(int64(delay) + 1))
+	}
+	return time.Duration(randv2.Int64N(int64(delay) + 1))
 }

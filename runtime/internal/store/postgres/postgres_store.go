@@ -1,5 +1,6 @@
 // Package postgres implements store.RunStore using database/sql against PostgreSQL 16,
-// enforcing atomic lease takeover and in-transaction ownership locking per ADR-0003.
+// enforcing atomic lease takeover, atomic tool claiming, boundary sanitization, and
+// in-transaction ownership locking per ADR-0003 and ADR-0005.
 package postgres
 
 import (
@@ -25,10 +26,7 @@ func New(db *sql.DB) *Store {
 }
 
 func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.Run, bool, error) {
-	input := in.InputPayload
-	if len(input) == 0 {
-		input = json.RawMessage(`{}`)
-	}
+	sanitizedInput := domain.SanitizeJSONObject(in.InputPayload)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -76,7 +74,7 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 		          created_at, updated_at, completed_at
 	`, in.TenantID, in.ThreadID, in.TraceID, in.IdempotencyKey,
 		in.ParentRunID, in.ForkedFromCheckpointID,
-		in.ModelID, in.PromptVersion, in.PricingVersion, string(input)))
+		in.ModelID, in.PromptVersion, in.PricingVersion, string(sanitizedInput)))
 	if errors.Is(err, sql.ErrNoRows) && in.IdempotencyKey != "" {
 		existing, fetchErr := scanRun(tx.QueryRowContext(ctx, `
 			SELECT id, tenant_id, thread_id, trace_id, COALESCE(idempotency_key, ''),
@@ -117,8 +115,6 @@ func (s *Store) AcquireOrTakeoverLease(ctx context.Context, workerID string, lea
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Lock a candidate row without blocking other workers, then execute the explicit
-	// conditional UPDATE matching ADR-0003 (status + lease_expires_at + fencing_token).
 	var candidateID string
 	var expectedToken int64
 	err = tx.QueryRowContext(ctx, `
@@ -170,7 +166,10 @@ func (s *Store) AcquireOrTakeoverLease(ctx context.Context, workerID string, lea
 		return nil, err
 	}
 
-	payload := domain.RedactPayload(map[string]any{"lease_ttl_ms": ttlMillis})
+	payload := domain.SanitizeEventPayload(
+		domain.EventLeaseAcquired,
+		domain.RedactPayload(map[string]any{"lease_ttl_ms": ttlMillis}),
+	)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO events (run_id, seq, event_type, worker_id, fencing_token, payload)
 		VALUES ($1, $2, 'lease_acquired', $3, $4, $5::jsonb)
@@ -228,6 +227,156 @@ func (s *Store) RenewLease(ctx context.Context, runID, workerID string, fencingT
 	return nil
 }
 
+func (s *Store) ClaimOrLoadToolCall(ctx context.Context, req store.ClaimToolCallRequest) (*store.ToolClaimResult, error) {
+	if req.IdempotencyKey == "" {
+		return nil, errors.New("tool claim requires non-empty idempotency_key")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock the run row and verify ownership before inspecting or claiming the tool operation.
+	var status, owner string
+	var token, lastSeq int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, COALESCE(lease_owner, ''), fencing_token, last_event_seq
+		FROM runs
+		WHERE id = $1
+		FOR UPDATE
+	`, req.RunID).Scan(&status, &owner, &token, &lastSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if domain.RunStatus(status) != domain.RunStatusRunning || owner != req.WorkerID || token != req.FencingToken {
+		return nil, domain.ErrLeaseLost
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, run_id::text, seq, event_type, COALESCE(step_name, ''),
+		       COALESCE(worker_id, ''), fencing_token, COALESCE(idempotency_key, ''),
+		       COALESCE(tool_capability, ''), payload, created_at
+		FROM events
+		WHERE run_id = $1
+		  AND idempotency_key = $2
+		  AND event_type IN ('tool_call_started', 'tool_call_completed')
+		ORDER BY seq ASC
+	`, req.RunID, req.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+
+	var startedEv, completedEv *domain.Event
+	for rows.Next() {
+		var ev domain.Event
+		var capStr string
+		if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.Seq, &ev.EventType, &ev.StepName,
+			&ev.WorkerID, &ev.FencingToken, &ev.IdempotencyKey, &capStr, &ev.Payload, &ev.CreatedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ev.ToolCapability = domain.ToolCapability(capStr)
+		if ev.EventType == domain.EventToolCallStarted && startedEv == nil {
+			c := ev
+			startedEv = &c
+		}
+		if ev.EventType == domain.EventToolCallCompleted && completedEv == nil {
+			c := ev
+			completedEv = &c
+		}
+	}
+	if closeErr := rows.Err(); closeErr != nil {
+		_ = rows.Close()
+		return nil, closeErr
+	}
+	_ = rows.Close()
+
+	if completedEv != nil {
+		return &store.ToolClaimResult{
+			Status:       store.ToolClaimCompleted,
+			StartedEvent: startedEv,
+			Receipt:      extractReceipt(completedEv.Payload),
+			LastEventSeq: lastSeq,
+		}, nil
+	}
+	if startedEv != nil {
+		return &store.ToolClaimResult{
+			Status:       store.ToolClaimAlreadyStarted,
+			StartedEvent: startedEv,
+			LastEventSeq: lastSeq,
+		}, nil
+	}
+
+	nextSeq := lastSeq + 1
+	sanitizedPayload := domain.SanitizeEventPayload(domain.EventToolCallStarted, req.Payload)
+	var evID int64
+	var createdAt time.Time
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO events (
+			run_id, seq, event_type, step_name, worker_id,
+			fencing_token, idempotency_key, tool_capability, payload
+		)
+		VALUES ($1, $2, 'tool_call_started', NULLIF($3, ''), $4, $5, $6, NULLIF($7, ''), $8::jsonb)
+		RETURNING id, created_at
+	`, req.RunID, nextSeq, req.StepName, req.WorkerID, req.FencingToken,
+		req.IdempotencyKey, string(req.Capability), string(sanitizedPayload)).Scan(&evID, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+
+	ttlMillis := req.LeaseTTL.Milliseconds()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE runs
+		SET last_event_seq = $1,
+		    lease_expires_at = CASE
+		        WHEN $2 > 0 THEN NOW() + ($2 * INTERVAL '1 millisecond')
+		        ELSE lease_expires_at
+		    END,
+		    updated_at = NOW()
+		WHERE id = $3
+		  AND status = 'running'
+		  AND lease_owner = $4
+		  AND fencing_token = $5
+	`, nextSeq, ttlMillis, req.RunID, req.WorkerID, req.FencingToken)
+	if err != nil {
+		return nil, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, domain.ErrLeaseLost
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &store.ToolClaimResult{
+		Status: store.ToolClaimAcquired,
+		StartedEvent: &domain.Event{
+			ID:             evID,
+			RunID:          req.RunID,
+			Seq:            nextSeq,
+			EventType:      domain.EventToolCallStarted,
+			StepName:       req.StepName,
+			WorkerID:       req.WorkerID,
+			FencingToken:   req.FencingToken,
+			IdempotencyKey: req.IdempotencyKey,
+			ToolCapability: req.Capability,
+			Payload:        sanitizedPayload,
+			CreatedAt:      createdAt,
+		},
+		LastEventSeq: nextSeq,
+	}, nil
+}
+
 func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) (*store.CommitResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -235,7 +384,6 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Lock the run row in the transaction and verify active lease ownership.
 	var status, owner string
 	var token, lastSeq int64
 	var threadID string
@@ -260,10 +408,7 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 	appended := make([]domain.Event, 0, len(req.Events))
 	for _, evIn := range req.Events {
 		nextSeq++
-		payload := evIn.Payload
-		if len(payload) == 0 {
-			payload = json.RawMessage(`{}`)
-		}
+		sanitizedPayload := domain.SanitizeEventPayload(evIn.EventType, evIn.Payload)
 		var evID int64
 		var createdAt time.Time
 		err := tx.QueryRowContext(ctx, `
@@ -274,7 +419,7 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 			VALUES ($1, $2, $3, NULLIF($4, ''), $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9::jsonb)
 			RETURNING id, created_at
 		`, req.RunID, nextSeq, string(evIn.EventType), evIn.StepName, req.WorkerID,
-			req.FencingToken, evIn.IdempotencyKey, string(evIn.ToolCapability), string(payload),
+			req.FencingToken, evIn.IdempotencyKey, string(evIn.ToolCapability), string(sanitizedPayload),
 		).Scan(&evID, &createdAt)
 		if err != nil {
 			return nil, err
@@ -289,17 +434,15 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 			FencingToken:   req.FencingToken,
 			IdempotencyKey: evIn.IdempotencyKey,
 			ToolCapability: evIn.ToolCapability,
-			Payload:        payload,
+			Payload:        sanitizedPayload,
 			CreatedAt:      createdAt,
 		})
 	}
 
 	var savedCkpt *domain.Checkpoint
 	if req.Checkpoint != nil {
-		pw := req.Checkpoint.PendingWrites
-		if len(pw) == 0 {
-			pw = json.RawMessage(`[]`)
-		}
+		sanitizedSnapshot := domain.SanitizeJSONObject(req.Checkpoint.StateSnapshot)
+		sanitizedPW := domain.SanitizePendingWrites(req.Checkpoint.PendingWrites)
 		var ckptID string
 		var createdAt time.Time
 		err := tx.QueryRowContext(ctx, `
@@ -310,7 +453,7 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 			VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, NULLIF($7, '')::uuid)
 			RETURNING id::text, created_at
 		`, req.RunID, threadID, req.Checkpoint.StepName, nextSeq,
-			string(req.Checkpoint.StateSnapshot), string(pw), req.Checkpoint.ParentCheckpointID,
+			string(sanitizedSnapshot), string(sanitizedPW), req.Checkpoint.ParentCheckpointID,
 		).Scan(&ckptID, &createdAt)
 		if err != nil {
 			return nil, err
@@ -321,8 +464,8 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 			ThreadID:           threadID,
 			StepName:           req.Checkpoint.StepName,
 			CoveredEventSeq:    nextSeq,
-			StateSnapshot:      req.Checkpoint.StateSnapshot,
-			PendingWrites:      pw,
+			StateSnapshot:      sanitizedSnapshot,
+			PendingWrites:      sanitizedPW,
 			ParentCheckpointID: req.Checkpoint.ParentCheckpointID,
 			CreatedAt:          createdAt,
 		}
@@ -343,11 +486,11 @@ func (s *Store) CommitTransaction(ctx context.Context, req store.CommitRequest) 
 
 	var outPayloadParam any
 	if len(req.OutputPayload) > 0 {
-		outPayloadParam = string(req.OutputPayload)
+		outPayloadParam = string(domain.SanitizeJSONObject(req.OutputPayload))
 	}
 	var errMsgParam any
 	if req.ErrorMessage != "" {
-		errMsgParam = req.ErrorMessage
+		errMsgParam = domain.SanitizeErrorMessage(req.ErrorMessage)
 	}
 	ttlMillis := req.LeaseTTL.Milliseconds()
 
@@ -491,6 +634,16 @@ func queryLatestCheckpoint(ctx context.Context, q interface {
 		return nil, err
 	}
 	return &c, nil
+}
+
+func extractReceipt(payload json.RawMessage) map[string]any {
+	var wrapper struct {
+		Receipt map[string]any `json:"receipt"`
+	}
+	if err := json.Unmarshal(payload, &wrapper); err == nil {
+		return wrapper.Receipt
+	}
+	return nil
 }
 
 func scanRun(row *sql.Row) (domain.Run, error) {
