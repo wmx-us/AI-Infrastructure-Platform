@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listEvalReports, listRuns } from './api';
+import { buildSpanTreeRows } from './spanTree';
 import type {
   AuthContext,
   CheckpointRecord,
@@ -11,6 +12,13 @@ import type {
   RunDetailResponse,
   RunDiffResult,
 } from './types';
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `fork-${crypto.randomUUID()}`;
+  }
+  return `fork-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
 
 export default function App() {
   const [auth, setAuth] = useState<AuthContext>({
@@ -28,6 +36,10 @@ export default function App() {
   // Fork modal state
   const [forkTargetCkpt, setForkTargetCkpt] = useState<CheckpointRecord | null>(null);
   const [forkPreview, setForkPreview] = useState<ForkPreviewResult | null>(null);
+  const [forkPreviewLoading, setForkPreviewLoading] = useState(false);
+  const [forkPreviewError, setForkPreviewError] = useState('');
+  const [forkSubmitting, setForkSubmitting] = useState(false);
+  const [forkIdempotencyKey, setForkIdempotencyKey] = useState('');
   const [forkMode, setForkMode] = useState<ForkSideEffectMode>('new_operation');
   const [forkModel, setForkModel] = useState('gpt-4.1');
   const [forkPromptVer, setForkPromptVer] = useState('v2');
@@ -39,7 +51,7 @@ export default function App() {
 
   const canFork = auth.role === 'operator' || auth.role === 'admin';
 
-  async function refreshRuns(preferredId?: string) {
+  async function refreshRuns(preferredId?: string, preferredCompareId?: string) {
     try {
       setErrorMsg('');
       const [list, reports] = await Promise.all([listRuns(auth), listEvalReports(auth).catch(() => [])]);
@@ -47,6 +59,13 @@ export default function App() {
       setEvalReports(reports);
       const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
       setSelectedId(nextId);
+      setCompareRunId((prev) => {
+        const candidate = preferredCompareId ?? prev;
+        if (candidate && candidate !== nextId && list.some((r) => r.ID === candidate)) {
+          return candidate;
+        }
+        return list.find((r) => r.ID !== nextId)?.ID ?? '';
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -80,10 +99,33 @@ export default function App() {
     };
   }, [auth, selectedId]);
 
+  useEffect(() => {
+    if (!selectedId) return;
+    setCompareRunId((prev) => {
+      if (prev && prev !== selectedId && runs.some((r) => r.ID === prev)) {
+        return prev;
+      }
+      return runs.find((r) => r.ID !== selectedId)?.ID ?? '';
+    });
+  }, [selectedId, runs]);
+
+  const spanTreeRows = useMemo(() => buildSpanTreeRows(detail?.spans ?? []), [detail]);
+
   const maxSpanDuration = useMemo(() => {
     const spans = detail?.spans ?? [];
     return spans.reduce((m, s) => Math.max(m, s.DurationMs), 1);
   }, [detail]);
+
+  const canSubmitFork = Boolean(
+    detail &&
+      forkTargetCkpt &&
+      forkPreview &&
+      !forkPreviewLoading &&
+      !forkPreviewError &&
+      !forkSubmitting &&
+      forkPreview.parent_run_id === detail.run.ID &&
+      forkPreview.checkpoint_id === forkTargetCkpt.ID
+  );
 
   async function handleCreateDemo() {
     try {
@@ -101,39 +143,53 @@ export default function App() {
 
   async function openForkModal(ckpt: CheckpointRecord) {
     if (!detail) return;
+    const runId = detail.run.ID;
     setForkTargetCkpt(ckpt);
     setForkPreview(null);
+    setForkPreviewError('');
+    setForkPreviewLoading(true);
+    setForkSubmitting(false);
+    setForkIdempotencyKey(makeIdempotencyKey());
     setForkModel(detail.run.ModelID || 'gpt-4.1');
     setForkPromptVer(detail.run.PromptVersion ? `${detail.run.PromptVersion}-fork` : 'v2');
     try {
-      const preview = await getForkPreview(auth, detail.run.ID, ckpt.ID);
-      setForkPreview(preview);
+      const preview = await getForkPreview(auth, runId, ckpt.ID);
+      setForkPreview((prev) => (prev === null ? preview : preview));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setForkPreviewError(msg);
+      setErrorMsg(msg);
+    } finally {
+      setForkPreviewLoading(false);
     }
   }
 
   async function submitFork() {
-    if (!detail || !forkTargetCkpt) return;
+    if (!detail || !forkTargetCkpt || !canSubmitFork) return;
+    const parentId = detail.run.ID;
     try {
+      setForkSubmitting(true);
       setErrorMsg('');
-      const forked = await forkRun(auth, detail.run.ID, {
+      const forked = await forkRun(auth, parentId, {
         checkpointId: forkTargetCkpt.ID,
         forkSideEffectMode: forkMode,
         modelId: forkModel,
         promptVersion: forkPromptVer,
         overridesJson: forkOverrides,
+        idempotencyKey: forkIdempotencyKey,
       });
       setForkTargetCkpt(null);
-      setCompareRunId(forked.ID);
-      await refreshRuns(forked.ID);
+      setForkPreview(null);
+      await refreshRuns(forked.ID, parentId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setForkSubmitting(false);
     }
   }
 
   async function runDiff() {
-    if (!selectedId || !compareRunId) return;
+    if (!selectedId || !compareRunId || compareRunId === selectedId) return;
     try {
       setErrorMsg('');
       const res = await diffRuns(auth, selectedId, compareRunId);
@@ -221,6 +277,8 @@ export default function App() {
                 <div className="muted" style={{ marginTop: 6 }}>
                   Model: {detail.run.ModelID || '-'} | Prompt: {detail.run.PromptVersion || '-'} |
                   Pricing: {detail.run.PricingVersion || '-'} | FencingToken: {detail.run.FencingToken}
+                  {detail.run.ForkSourceStepName ? ` | ForkStep: ${detail.run.ForkSourceStepName}` : ''}
+                  {detail.run.InputPayload == null ? ' | Snapshots hidden for viewer' : ''}
                 </div>
               </section>
 
@@ -271,11 +329,20 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {(detail.spans ?? []).map((sp) => (
+                      {spanTreeRows.map(({ span: sp, depth }) => (
                         <tr key={sp.ID || sp.SpanID}>
                           <td>
-                            <div className="mono">{sp.Name}</div>
-                            <span className={`badge ${sp.Status}`}>{sp.Status}</span>
+                            <div className="mono" style={{ paddingLeft: depth * 18 }}>
+                              {depth > 0 ? '└─ ' : ''}
+                              {sp.Name}
+                            </div>
+                            <div style={{ paddingLeft: depth * 18 }}>
+                              <span className={`badge ${sp.Status}`}>{sp.Status}</span>{' '}
+                              <span className="muted mono" style={{ fontSize: 11 }}>
+                                span={sp.SpanID}
+                                {sp.ParentSpanID ? ` parent=${sp.ParentSpanID}` : ' (root)'}
+                              </span>
+                            </div>
                           </td>
                           <td>{sp.SpanKind}</td>
                           <td className="mono">{sp.StepName || '-'}</td>
@@ -379,7 +446,7 @@ export default function App() {
                           </option>
                         ))}
                     </select>
-                    <button disabled={!compareRunId} onClick={() => void runDiff()}>
+                    <button disabled={!compareRunId || compareRunId === detail.run.ID} onClick={() => void runDiff()}>
                       Compute Aligned Diff
                     </button>
                   </div>
@@ -525,6 +592,14 @@ export default function App() {
               将从该步执行前快照（seq={forkTargetCkpt.CoveredEventSeq}）恢复，并重新执行分叉点之后的步骤。
             </div>
 
+            {forkPreviewLoading && (
+              <div className="muted">正在加载副作用预览（Fork Preview）...</div>
+            )}
+
+            {forkPreviewError && (
+              <div className="error-box">副作用预览失败：{forkPreviewError}</div>
+            )}
+
             {forkPreview && (
               <div className="warning-box">
                 <strong>副作用重放提示：</strong>
@@ -590,7 +665,9 @@ export default function App() {
               <button className="secondary" onClick={() => setForkTargetCkpt(null)}>
                 Cancel
               </button>
-              <button onClick={() => void submitFork()}>Confirm & Launch Fork</button>
+              <button disabled={!canSubmitFork} onClick={() => void submitFork()}>
+                {forkSubmitting ? 'Launching Fork...' : 'Confirm & Launch Fork'}
+              </button>
             </div>
           </div>
         </div>

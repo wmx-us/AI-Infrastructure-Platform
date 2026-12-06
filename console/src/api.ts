@@ -6,9 +6,10 @@ import type {
   Run,
   RunDetailResponse,
   RunDiffResult,
-} from './types';
+} from './types.ts';
+import { parseJsonLossless, serializeWithRawJsonField } from './jsonPrecision.ts';
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? '';
+const API_BASE = (import.meta as { env?: { VITE_API_BASE?: string } }).env?.VITE_API_BASE ?? '';
 
 async function request<T>(path: string, auth: AuthContext, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -22,9 +23,18 @@ async function request<T>(path: string, auth: AuthContext, init?: RequestInit): 
     },
   });
 
-  const data = await res.json().catch(() => ({}));
+  const rawText = await res.text();
+  let data: unknown = {};
+  if (rawText.trim()) {
+    try {
+      data = parseJsonLossless<unknown>(rawText);
+    } catch {
+      data = {};
+    }
+  }
   if (!res.ok) {
-    const msg = typeof data?.error === 'string' ? data.error : `HTTP ${res.status}`;
+    const errObj = data as { error?: unknown } | null;
+    const msg = typeof errObj?.error === 'string' ? errObj.error : `HTTP ${res.status}`;
     throw new Error(msg);
   }
   return data as T;
@@ -39,16 +49,19 @@ export async function createDemoRun(
   auth: AuthContext,
   payload: { modelId: string; promptVersion: string; inputJson: string }
 ): Promise<Run> {
-  const parsedInput = JSON.parse(payload.inputJson) as Record<string, unknown>;
-  const data = await request<{ run: Run }>('/v1/runs', auth, {
-    method: 'POST',
-    body: JSON.stringify({
+  const rawBody = serializeWithRawJsonField(
+    {
       task_type: 'demo_echo',
       model_id: payload.modelId,
       prompt_version: payload.promptVersion,
       pricing_version: '2026-12',
-      input_payload: parsedInput,
-    }),
+    },
+    'input_payload',
+    payload.inputJson
+  );
+  const data = await request<{ run: Run }>('/v1/runs', auth, {
+    method: 'POST',
+    body: rawBody,
   });
   return data.run;
 }
@@ -77,19 +90,25 @@ export async function forkRun(
     modelId: string;
     promptVersion: string;
     overridesJson: string;
+    idempotencyKey?: string;
   }
 ): Promise<Run> {
-  const overrides = body.overridesJson.trim() ? JSON.parse(body.overridesJson) : {};
-  const data = await request<{ run: Run }>(`/v1/runs/${encodeURIComponent(runId)}/fork`, auth, {
-    method: 'POST',
-    body: JSON.stringify({
+  const overridesRaw = body.overridesJson.trim() || '{}';
+  const rawBody = serializeWithRawJsonField(
+    {
       checkpoint_id: body.checkpointId,
       fork_side_effect_mode: body.forkSideEffectMode,
       model_id: body.modelId,
       prompt_version: body.promptVersion,
       pricing_version: '2026-12',
-      input_overrides: overrides,
-    }),
+      ...(body.idempotencyKey ? { idempotency_key: body.idempotencyKey } : {}),
+    },
+    'input_overrides',
+    overridesRaw
+  );
+  const data = await request<{ run: Run }>(`/v1/runs/${encodeURIComponent(runId)}/fork`, auth, {
+    method: 'POST',
+    body: rawBody,
   });
   return data.run;
 }

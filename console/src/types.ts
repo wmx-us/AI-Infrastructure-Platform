@@ -22,11 +22,12 @@ export interface Run {
   ParentRunID: string;
   ForkedFromCheckpointID: string;
   ForkSideEffectMode: ForkSideEffectMode;
+  ForkSourceStepName?: string;
   ModelID: string;
   PromptVersion: string;
   PricingVersion: string;
-  InputPayload: Record<string, unknown>;
-  OutputPayload?: Record<string, unknown>;
+  InputPayload?: Record<string, unknown> | null;
+  OutputPayload?: Record<string, unknown> | null;
   ErrorMessage: string;
   CreatedAt: string;
   UpdatedAt: string;
