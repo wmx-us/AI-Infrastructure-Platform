@@ -3,7 +3,7 @@
 
 BEGIN;
 
-ALTER TABLE runs DROP CONSTRAINT IF EXISTS fk_runs_forked_checkpoint;
+ALTER TABLE IF EXISTS runs DROP CONSTRAINT IF EXISTS fk_runs_forked_checkpoint;
 
 DROP TABLE IF EXISTS checkpoints;
 DROP TABLE IF EXISTS events;
