@@ -124,24 +124,49 @@ def _has_incomplete_spans(sample: RunTraceSample) -> bool:
     if len(llm_comp_events) > len(ok_llm_spans):
         return True
     ok_llm_by_step: dict[str, int] = {}
+    ok_llm_span_ids: set[str] = set()
+    ok_llm_work_keys: set[str] = set()
     for sp in ok_llm_spans:
         step = str(sp.get("StepName") or sp.get("step_name") or "").strip()
         if step:
             ok_llm_by_step[step] = ok_llm_by_step.get(step, 0) + 1
+        sid = str(sp.get("SpanID") or sp.get("span_id") or "").strip()
+        if sid:
+            ok_llm_span_ids.add(sid)
+        attrs = sp.get("Attributes") or sp.get("attributes")
+        if isinstance(attrs, dict):
+            wk = str(attrs.get("work_key") or "").strip()
+            if wk:
+                ok_llm_work_keys.add(wk)
+
+    llm_comp_by_step: dict[str, int] = {}
     for ev in llm_comp_events:
         step = str(ev.get("StepName") or "").strip()
-        if step and ok_llm_by_step and ok_llm_by_step.get(step, 0) == 0:
-            return True
+        if step:
+            llm_comp_by_step[step] = llm_comp_by_step.get(step, 0) + 1
+        pay = ev.get("Payload")
+        if isinstance(pay, dict):
+            ev_wk = str(pay.get("work_key") or "").strip()
+            ev_sid = str(pay.get("span_id") or "").strip()
+            if ev_wk and ev_wk not in ok_llm_work_keys:
+                return True
+            if ev_sid and ev_sid not in ok_llm_span_ids:
+                return True
+
+    if ok_llm_by_step:
+        for step, cnt in llm_comp_by_step.items():
+            if ok_llm_by_step.get(step, 0) < cnt:
+                return True
 
     has_own_tool_start = any(ev.get("EventType") == "tool_call_started" for ev in sample.events)
-    has_own_tool_comp = any(ev.get("EventType") == "tool_call_completed" for ev in sample.events)
+    tool_comp_events = [ev for ev in sample.events if ev.get("EventType") == "tool_call_completed"]
     ok_tool_spans = [
         sp
         for sp in sample.spans
         if (sp.get("SpanKind") or sp.get("span_kind")) == "tool"
         and str(sp.get("Status") or sp.get("status") or "ok") != "error"
     ]
-    if has_own_tool_start and has_own_tool_comp and len(ok_tool_spans) == 0:
+    if has_own_tool_start and tool_comp_events and len(ok_tool_spans) < len(tool_comp_events):
         return True
     return False
 
@@ -154,14 +179,21 @@ def _has_missing_fork_prefix(
     c_eval: CaseEvaluation,
 ) -> bool:
     if comparison_mode == "fork_aligned":
-        is_b_anc, is_c_anc, _ = _validate_fork_lineage(b_sample.case_id, b_sample, c_sample)
+        is_b_anc, is_c_anc, has_lca = _validate_fork_lineage(b_sample.case_id, b_sample, c_sample)
         if is_b_anc and not c_sample.ancestor_chain:
             ckpt_id = c_sample.forked_from_checkpoint_id
             if ckpt_id not in b_sample.checkpoint_prefixes and not b_sample.has_checkpoint_prefixes and b_sample.prefix_cost_micros == 0 and b_eval.cost_micros > 0:
                 return True
-        if is_c_anc and not b_sample.ancestor_chain:
+        elif is_c_anc and not b_sample.ancestor_chain:
             ckpt_id = b_sample.forked_from_checkpoint_id
-            if ckpt_id not in c_sample.checkpoint_prefixes and not c_sample.has_checkpoint_prefixes and c_sample.prefix_cost_micros == 0 and c_eval.cost_micros > 0:
+            if not b_sample.has_ancestor_prefix and (
+                not c_sample.has_checkpoint_prefixes
+                or ckpt_id not in c_sample.checkpoint_prefixes
+                or (c_sample.checkpoint_prefixes.get(ckpt_id, {}).get("cost_micros", 0) == 0 and c_eval.cost_micros > 0 and c_sample.prefix_cost_micros == 0)
+            ):
+                return True
+        elif has_lca and not (b_sample.ancestor_chain and c_sample.ancestor_chain):
+            if not b_sample.has_ancestor_prefix or not c_sample.has_ancestor_prefix:
                 return True
     else:
         for s in (b_sample, c_sample):
@@ -305,6 +337,28 @@ def _align_case_metrics(
         cmp_post_dur = c_eval.duration_ms
         cmp_post_tokens = c_tokens
         cmp_post_cost = c_eval.cost_micros
+    elif is_c_anc:
+        ckpt_id = b_sample.forked_from_checkpoint_id
+        ckpt_pref = c_sample.checkpoint_prefixes.get(ckpt_id) if c_sample.checkpoint_prefixes else None
+        if ckpt_pref is not None:
+            local_dur = int(ckpt_pref.get("duration_ms", 0))
+            local_tokens = int(ckpt_pref.get("input_tokens", 0)) + int(ckpt_pref.get("output_tokens", 0))
+            local_cost = int(ckpt_pref.get("cost_micros", 0))
+        else:
+            local_dur = c_sample.prefix_duration_ms
+            local_tokens = c_sample.prefix_input_tokens + c_sample.prefix_output_tokens
+            local_cost = c_sample.prefix_cost_micros
+
+        shared_dur = c_anc_dur + local_dur
+        shared_tokens = c_anc_tok + local_tokens
+        shared_cost = c_anc_cost + local_cost
+
+        base_post_dur = b_eval.duration_ms
+        base_post_tokens = b_tokens
+        base_post_cost = b_eval.cost_micros
+        cmp_post_dur = max(0, c_eval.duration_ms - local_dur)
+        cmp_post_tokens = max(0, c_tokens - local_tokens)
+        cmp_post_cost = max(0, c_eval.cost_micros - local_cost)
     elif b_sample.ancestor_chain and c_sample.ancestor_chain:
         b_nodes = _sample_chain_nodes(b_sample)
         c_nodes = _sample_chain_nodes(c_sample)

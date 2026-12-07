@@ -194,12 +194,19 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
             if "tool_call_started" not in event_types or "tool_call_failed" not in event_types:
                 failures.append("failed reconciliation case missing tool_call_started/tool_call_failed event")
             elif "timeout" in tool_kind or "cancel" in tool_kind:
+                _TIMEOUT_CANCEL_RE = re.compile(
+                    r"(?:\b(?:timed[\s_-]?out|deadline[\s_-]?exceeded|deadline\s+exceeded|"
+                    r"context\s+cancell?ed|operation\s+cancell?ed|call\s+cancell?ed|request\s+cancell?ed|"
+                    r"execution\s+timeout|tool\s+timeout|request\s+timeout|call\s+timeout)\b|"
+                    r"^(?:timeout|cancell?ed)\b)"
+                )
+
                 def _is_timeout_cancel(p: dict[str, Any]) -> bool:
-                    ec = str(p.get("error_code", "")).lower()
-                    if ec in ("timeout", "deadline_exceeded", "cancelled", "canceled"):
-                        return True
-                    msg = f"{p.get('error', '')} {p.get('reason', '')}".lower()
-                    return any(tok in msg for tok in ("timeout", "timed out", "timed_out", "deadline exceeded", "deadline_exceeded", "cancel"))
+                    ec = str(p.get("error_code", "")).strip().lower()
+                    if ec:
+                        return ec in ("timeout", "deadline_exceeded", "cancelled", "canceled")
+                    msg = f"{p.get('error', '')} {p.get('reason', '')}".lower().strip()
+                    return bool(_TIMEOUT_CANCEL_RE.search(msg))
 
                 if not any(_is_timeout_cancel(p) for p in tool_failed_payloads):
                     failures.append("failed timeout reconciliation case missing timeout/cancellation error reason")
@@ -208,24 +215,44 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if not sample.parent_run_id or not sample.forked_from_checkpoint_id:
             failures.append("fork verification case missing parent_run_id/forked_from_checkpoint_id lineage")
         check_name = str(case.input_data.get("check", ""))
-        tool_keys = [
-            str(ev.get("IdempotencyKey", ""))
+        start_keys = [
+            str(ev.get("IdempotencyKey") or "")
             for ev in sample.events
-            if ev.get("EventType") in ("tool_call_started", "tool_call_completed") and ev.get("IdempotencyKey")
+            if ev.get("EventType") == "tool_call_started"
+        ]
+        comp_keys = [
+            str(ev.get("IdempotencyKey") or "")
+            for ev in sample.events
+            if ev.get("EventType") == "tool_call_completed"
         ]
         if check_name in ("fork_new_operation_mode", "fork_continue_same_op"):
-            if "tool_call_started" not in event_types or "tool_call_completed" not in event_types or not tool_keys:
+            if not start_keys or not comp_keys or not all(start_keys) or not all(comp_keys):
                 failures.append(f"{check_name} missing tool_call_started/tool_call_completed operation key evidence")
+            elif comp_keys[-1] != start_keys[-1]:
+                failures.append(
+                    f"{check_name} mismatched tool start/completion idempotency keys: {start_keys[-1]!r} vs {comp_keys[-1]!r}"
+                )
+        confirmed_key = comp_keys[-1] if (start_keys and comp_keys and all(start_keys) and all(comp_keys) and comp_keys[-1] == start_keys[-1]) else ""
         if check_name == "fork_new_operation_mode":
             if sample.fork_side_effect_mode != "new_operation":
                 failures.append(f"fork_new_operation_mode requires fork_side_effect_mode='new_operation', got {sample.fork_side_effect_mode!r}")
-            if sample.parent_run_id and any(k.startswith(f"{sample.parent_run_id}:") for k in tool_keys):
-                failures.append("new_operation fork reused parent operation idempotency key")
+            if confirmed_key and (not sample.run_id or not confirmed_key.startswith(f"{sample.run_id}:")):
+                failures.append(f"new_operation fork key {confirmed_key!r} does not originate from child run {sample.run_id!r}")
         elif check_name == "fork_continue_same_op":
             if sample.fork_side_effect_mode != "continue_same_operation":
                 failures.append(f"fork_continue_same_op requires fork_side_effect_mode='continue_same_operation', got {sample.fork_side_effect_mode!r}")
-            if sample.run_id and any(k.startswith(f"{sample.run_id}:") for k in tool_keys):
-                failures.append("continue_same_operation fork derived a new child key instead of reusing ancestor key")
+            allowed_ancestors = {
+                aid
+                for aid in [sample.parent_run_id, *(str(n.get("run_id") or "") for n in sample.ancestor_chain)]
+                if aid
+            }
+            if confirmed_key:
+                if sample.run_id and confirmed_key.startswith(f"{sample.run_id}:"):
+                    failures.append("continue_same_operation fork derived a new child key instead of reusing ancestor key")
+                elif not any(confirmed_key.startswith(f"{aid}:") for aid in allowed_ancestors):
+                    failures.append(
+                        f"continue_same_operation fork key {confirmed_key!r} does not belong to ancestor chain {sorted(allowed_ancestors)!r}"
+                    )
 
     if case.category == "approval_workflow":
         if not has_approval_req:

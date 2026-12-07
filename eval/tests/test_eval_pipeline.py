@@ -784,6 +784,67 @@ class EvalPipelineTests(unittest.TestCase):
             self.assertEqual(parsed["case_count"], 1)
             self.assertEqual(parsed["summary_payload"]["pricing_status"], "complete")
 
+    def test_adr0016_timeout_phrases_fork_key_match_step_counts_and_legacy_siblings(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+
+        # 1. case-028 rejects non-timeout config/state errors mentioning timeout_seconds or cancelled ticket.
+        c_to = next(c for c in cases if c.case_id == "case-028")
+        for bad_msg in ("timeout_seconds must be a positive integer", "cannot reopen a cancelled ticket"):
+            bad = _make_sample_for_case(c_to)
+            bad.events[1]["Payload"] = {"error": bad_msg, "tool_name": "ticket"}
+            ok, failures = evaluate_deterministic(c_to, bad)
+            self.assertFalse(ok, f"expected {bad_msg!r} to fail case-028, got ok")
+            self.assertIn("timeout/cancellation", " | ".join(failures))
+        good = _make_sample_for_case(c_to)
+        good.events[1]["Payload"] = {"error": "context deadline exceeded", "tool_name": "ticket"}
+        ok, _ = evaluate_deterministic(c_to, good)
+        self.assertTrue(ok)
+
+        # 2. case-032/033 reject mismatched start/complete keys, empty completion key, and unrelated key.
+        for cid in ("case-032", "case-033"):
+            c_fk = next(c for c in cases if c.case_id == cid)
+            for s_key, k_comp in (
+                ("unrelated-run:tool_step", f"{c_fk.case_id}:tool_step"),
+                ("unrelated-run:tool_step", "unrelated-run:tool_step"),
+                (f"run-{cid}:tool_step", ""),
+            ):
+                s = _make_sample_for_case(c_fk)
+                if cid == "case-032" and k_comp == f"{c_fk.case_id}:tool_step":
+                    k_comp = f"{s.run_id}:tool_step"
+                elif cid == "case-033" and k_comp == f"{c_fk.case_id}:tool_step":
+                    k_comp = f"{s.parent_run_id}:tool_step"
+                s.events[0]["IdempotencyKey"] = s_key
+                s.events[1]["IdempotencyKey"] = k_comp
+                ok, _ = evaluate_deterministic(c_fk, s)
+                self.assertFalse(ok, f"{cid} should fail on ({s_key!r}, {k_comp!r})")
+
+        # 3. 2 plan_step completions + 1 ok plan_step span + 1 ok synth span -> incomplete_spans!
+        rep_s = _make_sample_for_case(c0)
+        rep_s.events.extend([
+            {"EventType": "llm_call_completed", "StepName": "plan_step"},
+            {"EventType": "llm_call_completed", "StepName": "plan_step"},
+        ])
+        rep_s.spans = [
+            {"SpanKind": "llm", "StepName": "plan_step", "Status": "ok", "DurationMs": 20, "InputTokens": 320, "OutputTokens": 110, "CostMicros": 304},
+            {"SpanKind": "tool", "StepName": "tool_step", "Status": "ok", "DurationMs": 5, "CostMicros": 50},
+            {"SpanKind": "llm", "StepName": "synthesize_step", "Status": "ok", "DurationMs": 15, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216},
+        ]
+        rep_step_cnt = run_comparison(version, [c0], [_make_sample_for_case(c0)], [rep_s])
+        self.assertEqual(rep_step_cnt.pricing_status, "incomplete_spans")
+
+        # 4. Legacy 4c47b54 siblings missing ancestor_prefix/ancestor_chain fail fork_aligned & mark incomplete_prefix in paired.
+        sib_rec = lambda rid: sample_from_record({
+            "case_id": c0.case_id, "dataset_version": version,
+            "run": {"ID": rid, "Status": "completed", "ModelID": "gpt-4.1-mini", "PromptVersion": "v1", "PricingVersion": "2026-12", "ParentRunID": "leg-root", "ForkedFromCheckpointID": "ckpt-tool", "OutputPayload": {"ticket_id": "T1", "order_id": 9007199254740993}},
+            "events": [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": f"{rid}:tool_step"}, {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": f"{rid}:tool_step", "Payload": {"receipt": {"ticket_id": "T1"}}}],
+            "spans": [{"SpanKind": "tool", "StepName": "tool_step", "DurationMs": 5, "CostMicros": 50}, {"SpanKind": "llm", "StepName": "synthesize_step", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216}],
+        }, version)
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0], [sib_rec("leg-s1")], [sib_rec("leg-s2")], comparison_mode="fork_aligned")
+        rep_sib_paired = run_comparison(version, [c0], [sib_rec("leg-s1")], [sib_rec("leg-s2")], comparison_mode="full_run_paired")
+        self.assertEqual(rep_sib_paired.pricing_status, "incomplete_prefix")
+
 
 if __name__ == "__main__":
     unittest.main()
