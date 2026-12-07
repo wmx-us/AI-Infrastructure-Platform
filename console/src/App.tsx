@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createDemoRun, diffRuns, forkRun, getForkPreview, getRunDetail, listEvalReports, listRuns } from './api';
 import { stringifyJsonLossless } from './jsonPrecision';
 import { buildSpanTreeRows } from './spanTree';
@@ -27,7 +27,10 @@ function decodeBearerClaims(token: string): { tenant_id?: string; role?: Role } 
     if (parts.length !== 2) return null;
     const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-    const parsed = JSON.parse(atob(pad)) as { tenant_id?: string; role?: Role };
+    const bin = atob(pad);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const decoded = new TextDecoder('utf-8').decode(bytes);
+    const parsed = JSON.parse(decoded) as { tenant_id?: string; role?: Role };
     return parsed;
   } catch {
     return null;
@@ -65,15 +68,23 @@ export default function App() {
   // Diff state
   const [compareRunId, setCompareRunId] = useState<string>('');
   const [diffResult, setDiffResult] = useState<RunDiffResult | null>(null);
+  const runsReqSeqRef = useRef(0);
+  const diffReqSeqRef = useRef(0);
+  const selectedIdRef = useRef(selectedId);
+  const compareRunIdRef = useRef(compareRunId);
+  selectedIdRef.current = selectedId;
+  compareRunIdRef.current = compareRunId;
 
   const canFork = auth.role === 'operator' || auth.role === 'admin';
   const canViewCheckpoints = auth.role === 'operator' || auth.role === 'admin';
 
   async function refreshRuns(preferredId?: string, preferredCompareId?: string, traceOverride?: string) {
+    const reqSeq = ++runsReqSeqRef.current;
     try {
       setErrorMsg('');
       const activeTrace = traceOverride !== undefined ? traceOverride : traceFilter;
       const [list, reports] = await Promise.all([listRuns(auth, activeTrace), listEvalReports(auth).catch(() => [])]);
+      if (reqSeq !== runsReqSeqRef.current) return;
       setRuns(list);
       setEvalReports(reports);
       const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
@@ -87,8 +98,10 @@ export default function App() {
       });
       setRefreshSeq((n) => n + 1);
     } catch (err) {
+      if (reqSeq !== runsReqSeqRef.current) return;
       setRuns([]);
       setDetail(null);
+      diffReqSeqRef.current++;
       setDiffResult(null);
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -100,6 +113,7 @@ export default function App() {
   }, [auth.tenantId, auth.role, auth.bearerToken]);
 
   useEffect(() => {
+    diffReqSeqRef.current++;
     setDiffResult(null);
     if (!selectedId) {
       setDetail(null);
@@ -218,11 +232,22 @@ export default function App() {
 
   async function runDiff() {
     if (!selectedId || !compareRunId || compareRunId === selectedId) return;
+    const reqSeq = ++diffReqSeqRef.current;
+    const reqBase = selectedId;
+    const reqCmp = compareRunId;
     try {
       setErrorMsg('');
-      const res = await diffRuns(auth, selectedId, compareRunId);
+      const res = await diffRuns(auth, reqBase, reqCmp);
+      if (
+        reqSeq !== diffReqSeqRef.current ||
+        selectedIdRef.current !== reqBase ||
+        compareRunIdRef.current !== reqCmp
+      ) {
+        return;
+      }
       setDiffResult(res);
     } catch (err) {
+      if (reqSeq !== diffReqSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   }
@@ -504,6 +529,7 @@ export default function App() {
                     <select
                       value={compareRunId}
                       onChange={(e) => {
+                        diffReqSeqRef.current++;
                         setCompareRunId(e.target.value);
                         setDiffResult(null);
                       }}
