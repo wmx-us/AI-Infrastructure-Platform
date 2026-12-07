@@ -89,7 +89,7 @@ def _summarize_version(
     avg_dur = (sum(durations) / total) if total > 0 else 0.0
     models = {s.model_id for s in samples if s.model_id}
     prompts = {s.prompt_version for s in samples if s.prompt_version}
-    pricings = {s.pricing_version for s in samples if s.pricing_version}
+    pricings = {s.pricing_version for s in samples} if samples else set()
     if len(models) > 1 or len(prompts) > 1 or len(pricings) > 1:
         raise ValueError(
             f"version batch {label!r} mixes multiple model_id/prompt_version/pricing_version values: "
@@ -112,25 +112,66 @@ def _summarize_version(
     )
 
 
+def _has_incomplete_spans(sample: RunTraceSample) -> bool:
+    if sample.ancestor_pricing_status == "incomplete_spans":
+        return True
+    llm_completed = sum(1 for ev in sample.events if ev.get("EventType") == "llm_call_completed")
+    llm_spans = sum(1 for sp in sample.spans if (sp.get("SpanKind") or sp.get("span_kind")) == "llm")
+    if llm_completed > llm_spans:
+        return True
+    has_own_tool_start = any(ev.get("EventType") == "tool_call_started" for ev in sample.events)
+    has_own_tool_comp = any(ev.get("EventType") == "tool_call_completed" for ev in sample.events)
+    tool_spans = sum(1 for sp in sample.spans if (sp.get("SpanKind") or sp.get("span_kind")) == "tool")
+    if has_own_tool_start and has_own_tool_comp and tool_spans == 0:
+        return True
+    return False
+
+
+def _sample_chain_nodes(sample: RunTraceSample) -> list[dict]:
+    nodes = [dict(n) for n in sample.ancestor_chain]
+    nodes.append({"run_id": sample.run_id, "child_checkpoint_id": "", "prefix_up_to_child": {}})
+    return nodes
+
+
+def _sum_chain_prefix(nodes: list[dict], end_idx: int) -> tuple[int, int, int]:
+    dur = tok = cost = 0
+    for i in range(end_idx):
+        pref = nodes[i].get("prefix_up_to_child") or {}
+        dur += int(pref.get("duration_ms", 0))
+        tok += int(pref.get("input_tokens", 0)) + int(pref.get("output_tokens", 0))
+        cost += int(pref.get("cost_micros", 0))
+    return dur, tok, cost
+
+
+def _step_rank(step: str) -> int:
+    return {"plan_step": 1, "tool_step": 2, "synthesize_step": 3}.get(step, 0)
+
+
 def _validate_fork_lineage(
     case_id: str, b_sample: RunTraceSample, c_sample: RunTraceSample
-) -> tuple[bool, bool]:
-    is_parent_to_fork = (
-        bool(c_sample.forked_from_checkpoint_id) and c_sample.parent_run_id == b_sample.run_id
+) -> tuple[bool, bool, bool]:
+    b_ids = [n["run_id"] for n in b_sample.ancestor_chain]
+    c_ids = [n["run_id"] for n in c_sample.ancestor_chain]
+    is_direct_or_multihop_desc = bool(c_sample.forked_from_checkpoint_id) and (
+        c_sample.parent_run_id == b_sample.run_id or b_sample.run_id in c_ids
     )
-    is_sibling_pair = (
-        bool(b_sample.forked_from_checkpoint_id)
-        and bool(c_sample.forked_from_checkpoint_id)
-        and bool(b_sample.parent_run_id)
-        and b_sample.parent_run_id == c_sample.parent_run_id
+    is_reverse_ancestor = bool(b_sample.forked_from_checkpoint_id) and (
+        b_sample.parent_run_id == c_sample.run_id or c_sample.run_id in b_ids
     )
-    if not (is_parent_to_fork or is_sibling_pair):
+    has_lca = bool(
+        (b_sample.forked_from_checkpoint_id and c_sample.forked_from_checkpoint_id)
+        and (
+            (b_sample.parent_run_id and b_sample.parent_run_id == c_sample.parent_run_id)
+            or bool(set(b_ids) & set(c_ids))
+        )
+    )
+    if not (is_direct_or_multihop_desc or is_reverse_ancestor or has_lca):
         raise ValueError(
-            f"fork_aligned mode requires valid parent->fork or sibling lineage for case {case_id}: "
+            f"fork_aligned mode requires valid parent->fork, multi-hop, or sibling/LCA lineage for case {case_id}: "
             f"base=({b_sample.run_id}, parent={b_sample.parent_run_id}, ckpt={b_sample.forked_from_checkpoint_id}), "
             f"compare=({c_sample.run_id}, parent={c_sample.parent_run_id}, ckpt={c_sample.forked_from_checkpoint_id})"
         )
-    return is_parent_to_fork, is_sibling_pair
+    return is_direct_or_multihop_desc, is_reverse_ancestor, has_lca
 
 
 def _align_case_metrics(
@@ -144,20 +185,62 @@ def _align_case_metrics(
     """Computes aligned post-fork deltas and effective totals for duration, tokens, and cost."""
     b_tokens = b_eval.input_tokens + b_eval.output_tokens
     c_tokens = c_eval.input_tokens + c_eval.output_tokens
+    b_anc_dur = b_sample.ancestor_prefix_duration_ms
+    b_anc_tok = b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens
+    b_anc_cost = b_sample.ancestor_prefix_cost_micros
+    c_anc_dur = c_sample.ancestor_prefix_duration_ms
+    c_anc_tok = c_sample.ancestor_prefix_input_tokens + c_sample.ancestor_prefix_output_tokens
+    c_anc_cost = c_sample.ancestor_prefix_cost_micros
 
     if comparison_mode == "full_run_paired":
+        b_full_dur = b_anc_dur + b_eval.duration_ms
+        b_full_tok = b_anc_tok + b_tokens
+        b_full_cost = b_anc_cost + b_eval.cost_micros
+        c_full_dur = c_anc_dur + c_eval.duration_ms
+        c_full_tok = c_anc_tok + c_tokens
+        c_full_cost = c_anc_cost + c_eval.cost_micros
         return {
-            "delta_duration_ms": c_eval.duration_ms - b_eval.duration_ms,
-            "delta_tokens": c_tokens - b_tokens,
-            "delta_cost_micros": c_eval.cost_micros - b_eval.cost_micros,
-            "effective_duration_ms": c_eval.duration_ms,
-            "effective_tokens": c_tokens,
-            "effective_cost_micros": c_eval.cost_micros,
+            "delta_duration_ms": c_full_dur - b_full_dur,
+            "delta_tokens": c_full_tok - b_full_tok,
+            "delta_cost_micros": c_full_cost - b_full_cost,
+            "effective_duration_ms": c_full_dur,
+            "effective_tokens": c_full_tok,
+            "effective_cost_micros": c_full_cost,
         }
 
-    is_parent_to_fork, _ = _validate_fork_lineage(case_id, b_sample, c_sample)
+    is_b_anc, is_c_anc, _ = _validate_fork_lineage(case_id, b_sample, c_sample)
 
-    if is_parent_to_fork:
+    if is_b_anc and c_sample.ancestor_chain and b_sample.run_id in [n["run_id"] for n in c_sample.ancestor_chain]:
+        c_nodes = _sample_chain_nodes(c_sample)
+        b_idx = next(i for i, n in enumerate(c_nodes[:-1]) if n["run_id"] == b_sample.run_id)
+        shared_dur, shared_tokens, shared_cost = _sum_chain_prefix(c_nodes, b_idx + 1)
+        b_up_to_b_dur, b_up_to_b_tok, b_up_to_b_cost = _sum_chain_prefix(c_nodes, b_idx)
+        b_local_dur = max(0, shared_dur - b_up_to_b_dur)
+        b_local_tok = max(0, shared_tokens - b_up_to_b_tok)
+        b_local_cost = max(0, shared_cost - b_up_to_b_cost)
+        mid_dur, mid_tok, mid_cost = _sum_chain_prefix(c_nodes[b_idx + 1 :], len(c_nodes[b_idx + 1 :]) - 1)
+        base_post_dur = max(0, b_eval.duration_ms - b_local_dur)
+        base_post_tokens = max(0, b_tokens - b_local_tok)
+        base_post_cost = max(0, b_eval.cost_micros - b_local_cost)
+        cmp_post_dur = mid_dur + c_eval.duration_ms
+        cmp_post_tokens = mid_tok + c_tokens
+        cmp_post_cost = mid_cost + c_eval.cost_micros
+    elif is_c_anc and b_sample.ancestor_chain and c_sample.run_id in [n["run_id"] for n in b_sample.ancestor_chain]:
+        b_nodes = _sample_chain_nodes(b_sample)
+        c_idx = next(i for i, n in enumerate(b_nodes[:-1]) if n["run_id"] == c_sample.run_id)
+        shared_dur, shared_tokens, shared_cost = _sum_chain_prefix(b_nodes, c_idx + 1)
+        c_up_to_c_dur, c_up_to_c_tok, c_up_to_c_cost = _sum_chain_prefix(b_nodes, c_idx)
+        c_local_dur = max(0, shared_dur - c_up_to_c_dur)
+        c_local_tok = max(0, shared_tokens - c_up_to_c_tok)
+        c_local_cost = max(0, shared_cost - c_up_to_c_cost)
+        mid_dur, mid_tok, mid_cost = _sum_chain_prefix(b_nodes[c_idx + 1 :], len(b_nodes[c_idx + 1 :]) - 1)
+        base_post_dur = mid_dur + b_eval.duration_ms
+        base_post_tokens = mid_tok + b_tokens
+        base_post_cost = mid_cost + b_eval.cost_micros
+        cmp_post_dur = max(0, c_eval.duration_ms - c_local_dur)
+        cmp_post_tokens = max(0, c_tokens - c_local_tok)
+        cmp_post_cost = max(0, c_eval.cost_micros - c_local_cost)
+    elif is_b_anc:
         ckpt_id = c_sample.forked_from_checkpoint_id
         ckpt_pref = b_sample.checkpoint_prefixes.get(ckpt_id) if b_sample.checkpoint_prefixes else None
         if ckpt_pref is not None:
@@ -169,13 +252,9 @@ def _align_case_metrics(
             local_tokens = b_sample.prefix_input_tokens + b_sample.prefix_output_tokens
             local_cost = b_sample.prefix_cost_micros
 
-        anc_dur = b_sample.ancestor_prefix_duration_ms
-        anc_tokens = b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens
-        anc_cost = b_sample.ancestor_prefix_cost_micros
-
-        shared_dur = anc_dur + local_dur
-        shared_tokens = anc_tokens + local_tokens
-        shared_cost = anc_cost + local_cost
+        shared_dur = b_anc_dur + local_dur
+        shared_tokens = b_anc_tok + local_tokens
+        shared_cost = b_anc_cost + local_cost
 
         base_post_dur = max(0, b_eval.duration_ms - local_dur)
         base_post_tokens = max(0, b_tokens - local_tokens)
@@ -183,35 +262,64 @@ def _align_case_metrics(
         cmp_post_dur = c_eval.duration_ms
         cmp_post_tokens = c_tokens
         cmp_post_cost = c_eval.cost_micros
+    elif b_sample.ancestor_chain and c_sample.ancestor_chain:
+        b_nodes = _sample_chain_nodes(b_sample)
+        c_nodes = _sample_chain_nodes(c_sample)
+        common = 0
+        while common < len(b_nodes) - 1 and common < len(c_nodes) - 1 and b_nodes[common]["run_id"] == c_nodes[common]["run_id"]:
+            common += 1
+        lca_idx = common - 1
+        lca_anc_dur, lca_anc_tok, lca_anc_cost = _sum_chain_prefix(b_nodes, lca_idx)
+        b_lca_pref = b_nodes[lca_idx].get("prefix_up_to_child") or {}
+        c_lca_pref = c_nodes[lca_idx].get("prefix_up_to_child") or {}
+        b_ld = int(b_lca_pref.get("duration_ms", 0))
+        b_lt = int(b_lca_pref.get("input_tokens", 0)) + int(b_lca_pref.get("output_tokens", 0))
+        b_lc = int(b_lca_pref.get("cost_micros", 0))
+        c_ld = int(c_lca_pref.get("duration_ms", 0))
+        c_lt = int(c_lca_pref.get("input_tokens", 0)) + int(c_lca_pref.get("output_tokens", 0))
+        c_lc = int(c_lca_pref.get("cost_micros", 0))
+        b_step = str(b_nodes[lca_idx].get("child_checkpoint_step", ""))
+        c_step = str(c_nodes[lca_idx].get("child_checkpoint_step", ""))
+        if _step_rank(c_step) and _step_rank(b_step) and _step_rank(c_step) < _step_rank(b_step):
+            s_ld, s_lt, s_lc = c_ld, c_lt, c_lc
+        elif _step_rank(b_step) and _step_rank(c_step) and _step_rank(b_step) < _step_rank(c_step):
+            s_ld, s_lt, s_lc = b_ld, b_lt, b_lc
+        else:
+            s_ld, s_lt, s_lc = min(b_ld, c_ld), min(b_lt, c_lt), min(b_lc, c_lc)
+        shared_dur = lca_anc_dur + s_ld
+        shared_tokens = lca_anc_tok + s_lt
+        shared_cost = lca_anc_cost + s_lc
+        b_mid_d, b_mid_t, b_mid_c = _sum_chain_prefix(b_nodes[common:], len(b_nodes[common:]) - 1)
+        c_mid_d, c_mid_t, c_mid_c = _sum_chain_prefix(c_nodes[common:], len(c_nodes[common:]) - 1)
+        base_post_dur = max(0, b_ld - s_ld) + b_mid_d + b_eval.duration_ms
+        base_post_tokens = max(0, b_lt - s_lt) + b_mid_t + b_tokens
+        base_post_cost = max(0, b_lc - s_lc) + b_mid_c + b_eval.cost_micros
+        cmp_post_dur = max(0, c_ld - s_ld) + c_mid_d + c_eval.duration_ms
+        cmp_post_tokens = max(0, c_lt - s_lt) + c_mid_t + c_tokens
+        cmp_post_cost = max(0, c_lc - s_lc) + c_mid_c + c_eval.cost_micros
     else:
-        b_anc_dur = b_sample.ancestor_prefix_duration_ms or b_sample.prefix_duration_ms
-        c_anc_dur = c_sample.ancestor_prefix_duration_ms or c_sample.prefix_duration_ms
-        b_anc_tok = (
-            (b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens)
-            or (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
-        )
-        c_anc_tok = (
-            (c_sample.ancestor_prefix_input_tokens + c_sample.ancestor_prefix_output_tokens)
-            or (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
-        )
-        b_anc_cost = b_sample.ancestor_prefix_cost_micros or b_sample.prefix_cost_micros
-        c_anc_cost = c_sample.ancestor_prefix_cost_micros or c_sample.prefix_cost_micros
+        b_anc_d = b_anc_dur or b_sample.prefix_duration_ms
+        c_anc_d = c_anc_dur or c_sample.prefix_duration_ms
+        b_anc_t = b_anc_tok or (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
+        c_anc_t = c_anc_tok or (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
+        b_anc_c = b_anc_cost or b_sample.prefix_cost_micros
+        c_anc_c = c_anc_cost or c_sample.prefix_cost_micros
 
         if b_sample.forked_from_checkpoint_id == c_sample.forked_from_checkpoint_id:
-            shared_dur = b_anc_dur or c_anc_dur
-            shared_tokens = b_anc_tok or c_anc_tok
-            shared_cost = b_anc_cost or c_anc_cost
+            shared_dur = b_anc_d or c_anc_d
+            shared_tokens = b_anc_t or c_anc_t
+            shared_cost = b_anc_c or c_anc_c
         else:
-            shared_dur = min(b_anc_dur, c_anc_dur)
-            shared_tokens = min(b_anc_tok, c_anc_tok)
-            shared_cost = min(b_anc_cost, c_anc_cost)
+            shared_dur = min(b_anc_d, c_anc_d)
+            shared_tokens = min(b_anc_t, c_anc_t)
+            shared_cost = min(b_anc_c, c_anc_c)
 
-        base_post_dur = max(0, b_anc_dur - shared_dur) + b_eval.duration_ms
-        base_post_tokens = max(0, b_anc_tok - shared_tokens) + b_tokens
-        base_post_cost = max(0, b_anc_cost - shared_cost) + b_eval.cost_micros
-        cmp_post_dur = max(0, c_anc_dur - shared_dur) + c_eval.duration_ms
-        cmp_post_tokens = max(0, c_anc_tok - shared_tokens) + c_tokens
-        cmp_post_cost = max(0, c_anc_cost - shared_cost) + c_eval.cost_micros
+        base_post_dur = max(0, b_anc_d - shared_dur) + b_eval.duration_ms
+        base_post_tokens = max(0, b_anc_t - shared_tokens) + b_tokens
+        base_post_cost = max(0, b_anc_c - shared_cost) + b_eval.cost_micros
+        cmp_post_dur = max(0, c_anc_d - shared_dur) + c_eval.duration_ms
+        cmp_post_tokens = max(0, c_anc_t - shared_tokens) + c_tokens
+        cmp_post_cost = max(0, c_anc_c - shared_cost) + c_eval.cost_micros
 
     return {
         "delta_duration_ms": cmp_post_dur - base_post_dur,
@@ -262,6 +370,7 @@ def run_comparison(
     effective_tokens_sum = 0
     effective_cost_sum = 0
     unknown_pricing_total = 0
+    incomplete_spans = False
 
     for case in cases:
         key = (case.case_id, dataset_version)
@@ -274,6 +383,8 @@ def run_comparison(
 
         b_eval = evaluate_case(case, b_sample, judge)
         c_eval = evaluate_case(case, c_sample, judge)
+        if _has_incomplete_spans(b_sample) or _has_incomplete_spans(c_sample):
+            incomplete_spans = True
         unknown_pricing_total += (
             b_eval.unknown_pricing_spans
             + c_eval.unknown_pricing_spans
@@ -306,7 +417,7 @@ def run_comparison(
     base_metrics = _summarize_version(base_label, paired_base_samples, base_evals)
     cmp_metrics = _summarize_version(compare_label, paired_cmp_samples, cmp_evals)
     total_cases = len(cases)
-    pricing_status = "partial_unknown_pricing" if unknown_pricing_total > 0 else "complete"
+    pricing_status = "incomplete_spans" if incomplete_spans else ("partial_unknown_pricing" if unknown_pricing_total > 0 else "complete")
 
     return DiffReport(
         dataset_version=dataset_version,

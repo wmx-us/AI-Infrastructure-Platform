@@ -1,4 +1,5 @@
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 
@@ -6,14 +7,36 @@ from .client import ControlPlaneClient
 from .models import RunTraceSample
 from .runner import load_dataset, run_comparison
 
+_MAX_SAFE_JS_INT = 9007199254740991
+
+
+def _parse_lossless_float(raw: str) -> int | float:
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return float(raw)
+    if dec.is_finite() and dec == dec.to_integral_value():
+        iv = int(dec)
+        if abs(iv) > _MAX_SAFE_JS_INT:
+            return iv
+    return float(raw)
+
+
+def loads_lossless(raw_text: str) -> object:
+    """Decodes JSON while preserving exact integers written as floats/scientific notation
+    (e.g. 9007199254740993.0, 9.007199254740993e15, 90071992547409930e-1) beyond 53 bits."""
+    return json.loads(raw_text, parse_float=_parse_lossless_float)
+
 
 def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str = "") -> RunTraceSample:
     """Converts either a flat sample dict or a raw /v1/runs/{id}/eval-export JSON payload into RunTraceSample."""
     if "run" in item and isinstance(item["run"], dict):
         run = item["run"]
         anc = item.get("ancestor_prefix") or {}
+        in_pay = run.get("InputPayload") or {}
+        raw_cid = item.get("case_id") or (in_pay.get("case_id") if isinstance(in_pay, dict) else "") or fallback_case_id
         return RunTraceSample(
-            case_id=str(item.get("case_id") or fallback_case_id),
+            case_id=str(raw_cid or ""),
             dataset_version=str(item.get("dataset_version", dataset_version)),
             run_id=str(run["ID"]),
             status=str(run["Status"]),
@@ -30,6 +53,9 @@ def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str =
             ancestor_prefix_output_tokens=int(anc.get("output_tokens", 0)),
             ancestor_prefix_cost_micros=int(anc.get("cost_micros", 0)),
             ancestor_unknown_pricing_spans=int(anc.get("unknown_pricing_spans", 0)),
+            ancestor_pricing_status=str(anc.get("pricing_status", "")),
+            fork_side_effect_mode=str(run.get("ForkSideEffectMode", "")),
+            ancestor_chain=list(item.get("ancestor_chain") or []),
             checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
         )
 
@@ -56,14 +82,20 @@ def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str =
         ancestor_prefix_output_tokens=int(item.get("ancestor_prefix_output_tokens", anc.get("output_tokens", 0))),
         ancestor_prefix_cost_micros=int(item.get("ancestor_prefix_cost_micros", anc.get("cost_micros", 0))),
         ancestor_unknown_pricing_spans=int(item.get("ancestor_unknown_pricing_spans", anc.get("unknown_pricing_spans", 0))),
+        ancestor_pricing_status=str(item.get("ancestor_pricing_status", anc.get("pricing_status", ""))),
+        fork_side_effect_mode=str(item.get("fork_side_effect_mode", "")),
+        ancestor_chain=list(item.get("ancestor_chain") or []),
         checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
     )
 
 
 def _load_samples(path: str, dataset_version: str, default_case_id: str = "") -> list[RunTraceSample]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = loads_lossless(Path(path).read_text(encoding="utf-8"))
     items = [raw] if isinstance(raw, dict) else raw
-    return [sample_from_record(item, dataset_version, default_case_id) for item in items]
+    samples = [sample_from_record(item, dataset_version, default_case_id) for item in items]
+    if len(samples) > 1 and any(not s.case_id for s in samples):
+        raise ValueError(f"batch samples file {path!r} contains record(s) without case_id")
+    return samples
 
 
 def main() -> None:

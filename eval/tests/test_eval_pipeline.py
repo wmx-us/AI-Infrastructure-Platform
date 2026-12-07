@@ -8,7 +8,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ai_infra_eval.cli import sample_from_record
+from ai_infra_eval.cli import loads_lossless, sample_from_record
 from ai_infra_eval.judges import OpenAIGatewayJudge, evaluate_deterministic
 from ai_infra_eval.models import RunTraceSample
 from ai_infra_eval.runner import load_dataset, run_comparison
@@ -21,23 +21,48 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
     for k, v in case.exact_int_checks.items():
         out[k] = v
 
+    run_id = f"run-{case.case_id}-{prompt_ver}"
     key = f"k-{case.case_id}"
+    completed_payload = {"receipt": {"ticket_id": out["ticket_id"]}} if "ticket_id" in out else {}
     events = [
         {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
-        {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key},
+        {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key, "Payload": completed_payload},
     ]
-    parent_run_id = None
-    fork_ckpt_id = None
+    spans = [
+        {"SpanKind": "tool", "DurationMs": 0, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50 if cost >= 50 else 0},
+        {"SpanKind": "llm", "DurationMs": dur, "InputTokens": 200, "OutputTokens": 100, "CostMicros": cost - 50 if cost >= 50 else cost},
+    ]
+    parent_run_id = ""
+    fork_ckpt_id = ""
+    fork_mode = ""
 
-    if case.category == "rate_limit_recovery" and any(k in case.input_data for k in ("simulate_429", "simulate_5xx", "retry_after_s")):
-        events = [{"EventType": "llm_call_retrying", "StepName": "plan_step"}, *events]
+    if case.category == "rate_limit_recovery":
+        if "simulate_429" in case.input_data or "retry_after_s" in case.input_data:
+            retry_after_ms = int(case.input_data.get("retry_after_s", 0)) * 1000
+            events = [
+                {
+                    "EventType": "llm_call_retrying",
+                    "StepName": "plan_step",
+                    "Payload": {"status_code": 429, "delay_ms": max(100, retry_after_ms), "reason": "gateway returned HTTP 429"},
+                },
+                *events,
+            ]
+        elif "simulate_5xx" in case.input_data:
+            events = [
+                {
+                    "EventType": "llm_call_retrying",
+                    "StepName": "plan_step",
+                    "Payload": {"status_code": 503, "delay_ms": 150, "reason": "gateway returned HTTP 503"},
+                },
+                *events,
+            ]
     elif case.category == "reconciliation":
         tool_kind = str(case.input_data.get("tool", ""))
         if case.expected_status == "completed":
             events = [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key}]
             if tool_kind == "queryable_delayed_receipt":
                 events.append({"EventType": "tool_call_reconciling", "StepName": "tool_step", "IdempotencyKey": key})
-            events.append({"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key})
+            events.append({"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key, "Payload": completed_payload})
         elif case.expected_status == "needs_reconciliation":
             events = [
                 {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
@@ -52,6 +77,19 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
     elif case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
         parent_run_id = f"parent-{case.case_id}"
         fork_ckpt_id = f"ckpt-{case.case_id}"
+        chk = str(case.input_data.get("check", ""))
+        if chk == "fork_new_operation_mode":
+            fork_mode = "new_operation"
+            events = [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": f"{run_id}:tool_step"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": f"{run_id}:tool_step", "Payload": completed_payload},
+            ]
+        elif chk == "fork_continue_same_op":
+            fork_mode = "continue_same_operation"
+            events = [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": f"{parent_run_id}:tool_step"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": f"{parent_run_id}:tool_step", "Payload": completed_payload},
+            ]
     elif case.expected_status == "failed":
         events = [{"EventType": "run_failed", "StepName": "", "Payload": {"error": "Bearer [REDACTED]"}}]
     elif case.category == "approval_workflow":
@@ -72,16 +110,17 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
     return RunTraceSample(
         case_id=case.case_id,
         dataset_version=case.dataset_version,
-        run_id=f"run-{case.case_id}-{prompt_ver}",
+        run_id=run_id,
         status=case.expected_status,
         model_id=model_id,
         prompt_version=prompt_ver,
         pricing_version="2026-12",
         output=out,
         events=events,
-        spans=[{"SpanKind": "llm", "DurationMs": dur, "InputTokens": 200, "OutputTokens": 100, "CostMicros": cost}],
+        spans=spans,
         parent_run_id=parent_run_id,
         forked_from_checkpoint_id=fork_ckpt_id,
+        fork_side_effect_mode=fork_mode,
     )
 
 
@@ -390,7 +429,7 @@ class EvalPipelineTests(unittest.TestCase):
             },
             "events": [
                 {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k-1"},
-                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1", "Payload": {"receipt": {"ticket_id": "T-1"}}},
             ],
             "spans": [
                 {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
@@ -414,7 +453,7 @@ class EvalPipelineTests(unittest.TestCase):
             },
             "events": [
                 {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k-1"},
-                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1", "Payload": {"receipt": {"ticket_id": "T-1"}}},
             ],
             "spans": [
                 {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
@@ -487,7 +526,10 @@ class EvalPipelineTests(unittest.TestCase):
         base_sib.run_id = "sib-plan"
         base_sib.parent_run_id = "run-A"
         base_sib.forked_from_checkpoint_id = "ckpt-plan"
-        base_sib.spans = [{"SpanKind": "llm", "DurationMs": 40, "InputTokens": 350, "OutputTokens": 150, "CostMicros": 420}]
+        base_sib.spans = [
+            {"SpanKind": "tool", "DurationMs": 0, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+            {"SpanKind": "llm", "DurationMs": 40, "InputTokens": 350, "OutputTokens": 150, "CostMicros": 370},
+        ]
         base_sib.ancestor_prefix_duration_ms = 15
         base_sib.ancestor_prefix_input_tokens = 140
         base_sib.ancestor_prefix_output_tokens = 60
@@ -497,7 +539,10 @@ class EvalPipelineTests(unittest.TestCase):
         cmp_sib.run_id = "sib-tool"
         cmp_sib.parent_run_id = "run-A"
         cmp_sib.forked_from_checkpoint_id = "ckpt-tool"
-        cmp_sib.spans = [{"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 266}]
+        cmp_sib.spans = [
+            {"SpanKind": "tool", "DurationMs": 0, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+            {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216},
+        ]
         cmp_sib.ancestor_prefix_duration_ms = 25
         cmp_sib.ancestor_prefix_input_tokens = 320
         cmp_sib.ancestor_prefix_output_tokens = 110
@@ -511,13 +556,113 @@ class EvalPipelineTests(unittest.TestCase):
         self.assertEqual(rep.effective_total_tokens, 700)
         self.assertEqual(rep.pricing_status, "partial_unknown_pricing")
 
-        # Mixed pricing_version within one batch must fail loudly.
+        # Mixed pricing_version within one batch must fail loudly (including empty vs non-empty).
         c1 = cases[1]
         s0 = _make_sample_for_case(c0)
         s1 = _make_sample_for_case(c1)
         s1.pricing_version = "2026-11"
         with self.assertRaises(ValueError):
             run_comparison(version, [c0, c1], [s0, s1], [_make_sample_for_case(c0), _make_sample_for_case(c1)])
+
+    def test_adr0013_receipt_provenance_strict_fault_fork_lossless_and_multihop(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+
+        # 1. Model ticket_id missing in receipt OR mismatched with receipt fails.
+        no_rcpt = _make_sample_for_case(c0)
+        no_rcpt.events[-1]["Payload"] = {"receipt": {"tool": "echo_tool"}}
+        ok, failures = evaluate_deterministic(c0, no_rcpt)
+        self.assertFalse(ok)
+        self.assertIn("missing ticket_id", " | ".join(failures))
+
+        spoof_rcpt = _make_sample_for_case(c0)
+        spoof_rcpt.output["ticket_id"] = "LLM-SPOOF"
+        spoof_rcpt.events[-1]["Payload"] = {"receipt": {"ticket_id": "TKT-REAL"}}
+        ok, failures = evaluate_deterministic(c0, spoof_rcpt)
+        self.assertFalse(ok)
+        self.assertIn("does not match confirmed tool receipt", " | ".join(failures))
+
+        # 2. 503 cannot pass 429 case; planning HTTP 400 cannot pass case-028 tool timeout.
+        c_429 = next(c for c in cases if c.case_id == "case-009")
+        wrong_503 = _make_sample_for_case(c_429)
+        wrong_503.events[0]["Payload"] = {"status_code": 503, "reason": "HTTP 503"}
+        ok, failures = evaluate_deterministic(c_429, wrong_503)
+        self.assertFalse(ok)
+        self.assertIn("HTTP 429 retry evidence", " | ".join(failures))
+
+        c_timeout = next(c for c in cases if c.case_id == "case-028")
+        plan_400 = _make_sample_for_case(c_timeout)
+        plan_400.events = [{"EventType": "llm_call_failed", "StepName": "plan_step"}, {"EventType": "run_failed"}]
+        ok, failures = evaluate_deterministic(c_timeout, plan_400)
+        self.assertFalse(ok)
+        self.assertIn("tool_call_started/tool_call_failed", " | ".join(failures))
+
+        # 3. Swapped fork_new_operation_mode / fork_continue_same_op fails.
+        c_new = next(c for c in cases if c.case_id == "case-032")
+        bad_new = _make_sample_for_case(c_new)
+        bad_new.fork_side_effect_mode = "continue_same_operation"
+        ok, _ = evaluate_deterministic(c_new, bad_new)
+        self.assertFalse(ok)
+
+        c_cont = next(c for c in cases if c.case_id == "case-033")
+        bad_cont = _make_sample_for_case(c_cont)
+        bad_cont.fork_side_effect_mode = "new_operation"
+        ok, _ = evaluate_deterministic(c_cont, bad_cont)
+        self.assertFalse(ok)
+
+        # 4. loads_lossless preserves exact 64-bit integer from .0 / e15 / e-1 float literals.
+        decoded = loads_lossless('{"dot0": 9007199254740993.0, "sci": 9.007199254740993e15, "neg": 90071992547409930e-1}')
+        self.assertEqual(decoded["dot0"], 9007199254740993)
+        self.assertEqual(decoded["sci"], 9007199254740993)
+        self.assertEqual(decoded["neg"], 9007199254740993)
+
+        # 5. Multi-hop root -> grandchild & grandchild -> root both align at delta=0, effective=570/700.
+        root_a = _make_sample_for_case(c0, cost=570, dur=30)
+        root_a.run_id = "run-A"
+        root_a.spans = [
+            {"SpanKind": "llm", "StepName": "plan_step", "DurationMs": 25, "InputTokens": 320, "OutputTokens": 110, "CostMicros": 304},
+            {"SpanKind": "tool", "StepName": "tool_step", "DurationMs": 5, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+            {"SpanKind": "llm", "StepName": "synthesize_step", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216},
+        ]
+        grand_c = _make_sample_for_case(c0, cost=266, dur=25)
+        grand_c.run_id = "run-C"
+        grand_c.parent_run_id = "run-B"
+        grand_c.forked_from_checkpoint_id = "ckpt-B-tool"
+        grand_c.ancestor_prefix_duration_ms = 25
+        grand_c.ancestor_prefix_input_tokens = 320
+        grand_c.ancestor_prefix_output_tokens = 110
+        grand_c.ancestor_prefix_cost_micros = 304
+        grand_c.ancestor_chain = [
+            {"run_id": "run-A", "child_checkpoint_id": "ckpt-A-tool", "prefix_up_to_child": {"duration_ms": 25, "input_tokens": 320, "output_tokens": 110, "cost_micros": 304}},
+            {"run_id": "run-B", "child_checkpoint_id": "ckpt-B-tool", "prefix_up_to_child": {"duration_ms": 0, "input_tokens": 0, "output_tokens": 0, "cost_micros": 0}},
+        ]
+        grand_c.spans = [
+            {"SpanKind": "tool", "StepName": "tool_step", "DurationMs": 5, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+            {"SpanKind": "llm", "StepName": "synthesize_step", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216},
+        ]
+        for pair in ((root_a, grand_c), (grand_c, root_a)):
+            rep_hop = run_comparison(version, [c0], [pair[0]], [pair[1]], comparison_mode="fork_aligned")
+            self.assertEqual(rep_hop.delta_total_cost_micros, 0)
+            self.assertEqual(rep_hop.effective_total_cost_micros, 570)
+            self.assertEqual(rep_hop.effective_total_tokens, 700)
+        rep_paired = run_comparison(version, [c0], [root_a], [grand_c], comparison_mode="full_run_paired")
+        self.assertEqual(rep_paired.delta_total_cost_micros, 0)
+        self.assertEqual(rep_paired.effective_total_cost_micros, 570)
+
+        # 6. Missing LLM span reports incomplete_spans & mixing empty/non-empty pricing_version fails.
+        miss_span = _make_sample_for_case(c0)
+        miss_span.events.extend([
+            {"EventType": "llm_call_completed", "StepName": "plan_step"},
+            {"EventType": "llm_call_completed", "StepName": "synthesize_step"},
+        ])
+        rep_inc = run_comparison(version, [c0], [_make_sample_for_case(c0)], [miss_span])
+        self.assertEqual(rep_inc.pricing_status, "incomplete_spans")
+
+        c1 = cases[1]
+        s_empty_price = _make_sample_for_case(c1)
+        s_empty_price.pricing_version = ""
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0, c1], [_make_sample_for_case(c0), s_empty_price], [_make_sample_for_case(c0), _make_sample_for_case(c1)])
 
 
 if __name__ == "__main__":

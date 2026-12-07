@@ -73,10 +73,12 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if actual_val != expected_val:
             failures.append(f"exact int mismatch for {int_key}: expected {expected_val}, got {actual_val!r}")
 
-    # Track per-type, causal ordering, and step uniqueness across events.
+    # Track per-type, causal ordering, receipts, retries, and step uniqueness across events.
     completed_by_key: dict[str, int] = {}
     completed_by_step: dict[str, int] = {}
     started_keys: set[str] = set()
+    completed_ticket_receipts: list[str] = []
+    retrying_payloads: list[dict[str, Any]] = []
     event_types: set[str] = set()
     has_approval_req = False
     approval_decisions: list[tuple[int, str]] = []
@@ -86,6 +88,7 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
     for idx, ev in enumerate(sample.events):
         ev_type = str(ev.get("EventType", ""))
         event_types.add(ev_type)
+        payload = ev.get("Payload") or {}
         if ev_type == "tool_call_started":
             tool_events_indices.append(idx)
             if ev.get("IdempotencyKey"):
@@ -97,12 +100,18 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
             step = str(ev.get("StepName", "")).strip()
             if step:
                 completed_by_step[step] = completed_by_step.get(step, 0) + 1
+            if isinstance(payload, dict):
+                rec = payload.get("receipt")
+                if isinstance(rec, dict) and rec.get("ticket_id") not in (None, ""):
+                    completed_ticket_receipts.append(str(rec["ticket_id"]))
+        elif ev_type == "llm_call_retrying":
+            if isinstance(payload, dict):
+                retrying_payloads.append(payload)
         elif ev_type == "run_completed":
             run_completed_indices.append(idx)
         elif ev_type == "approval_requested":
             has_approval_req = True
         elif ev_type == "approval_resolved":
-            payload = ev.get("Payload") or {}
             if isinstance(payload, dict) and payload.get("decision"):
                 approval_decisions.append((idx, str(payload["decision"])))
 
@@ -121,15 +130,43 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if "tool_call_started" not in event_types or "tool_call_completed" not in event_types:
             failures.append("ticket_triage case missing tool_call_started/tool_call_completed receipt")
 
+    if case.expected_status == "completed" and "ticket_id" in case.required_keys:
+        if not completed_ticket_receipts:
+            failures.append("tool_call_completed receipt missing ticket_id")
+        else:
+            out_ticket = str(sample.output.get("ticket_id", ""))
+            if out_ticket and out_ticket not in completed_ticket_receipts:
+                failures.append(
+                    f"output ticket_id {out_ticket!r} does not match confirmed tool receipt {completed_ticket_receipts!r}"
+                )
+
     if case.category == "rate_limit_recovery":
-        needs_retry = any(k in case.input_data for k in ("simulate_429", "simulate_5xx", "retry_after_s"))
-        has_span_retry = any(
-            int((sp.get("Attributes") or sp.get("attributes") or {}).get("attempts", 1)) > 1
+        needs_429 = any(k in case.input_data for k in ("simulate_429", "retry_after_s"))
+        needs_5xx = "simulate_5xx" in case.input_data
+        span_retry_attrs = [
+            (sp.get("Attributes") or sp.get("attributes") or {})
             for sp in sample.spans
             if isinstance(sp.get("Attributes") or sp.get("attributes"), dict)
-        )
-        if needs_retry and "llm_call_retrying" not in event_types and not has_span_retry:
-            failures.append("rate_limit_recovery case missing retry evidence (llm_call_retrying or attempts>1)")
+            and int((sp.get("Attributes") or sp.get("attributes") or {}).get("attempts", 1)) > 1
+        ]
+        if needs_429:
+            has_429 = any(
+                int(p.get("status_code") or 0) == 429 or "429" in str(p.get("reason", ""))
+                for p in retrying_payloads
+            ) or any(int(a.get("status_code") or 0) == 429 for a in span_retry_attrs)
+            if not has_429:
+                failures.append("rate_limit_recovery case missing HTTP 429 retry evidence")
+            if "retry_after_s" in case.input_data and retrying_payloads:
+                min_delay_ms = int(case.input_data["retry_after_s"]) * 1000
+                if not any(int(p.get("delay_ms") or 0) >= min_delay_ms for p in retrying_payloads):
+                    failures.append(f"rate_limit_recovery case did not honor retry_after_s>={min_delay_ms}ms")
+        elif needs_5xx:
+            has_5xx = any(
+                int(p.get("status_code") or 0) >= 500 or any(tok in str(p.get("reason", "")) for tok in ("500", "502", "503", "504", "5xx"))
+                for p in retrying_payloads
+            ) or any(int(a.get("status_code") or 0) >= 500 for a in span_retry_attrs)
+            if not has_5xx:
+                failures.append("rate_limit_recovery case missing 5xx retry evidence")
 
     if case.category == "reconciliation":
         tool_kind = str(case.input_data.get("tool", ""))
@@ -140,12 +177,29 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
                 failures.append("queryable_delayed_receipt case missing tool_call_reconciling evidence")
         elif case.expected_status == "needs_reconciliation" and "run_needs_reconciliation" not in event_types:
             failures.append("needs_reconciliation case missing run_needs_reconciliation event")
-        elif case.expected_status == "failed" and "tool_call_failed" not in event_types and "run_failed" not in event_types:
-            failures.append("failed reconciliation case missing tool_call_failed/run_failed event")
+        elif case.expected_status == "failed":
+            if "tool_call_started" not in event_types or "tool_call_failed" not in event_types:
+                failures.append("failed reconciliation case missing tool_call_started/tool_call_failed event")
 
     if case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
         if not sample.parent_run_id or not sample.forked_from_checkpoint_id:
             failures.append("fork verification case missing parent_run_id/forked_from_checkpoint_id lineage")
+        check_name = str(case.input_data.get("check", ""))
+        tool_keys = [
+            str(ev.get("IdempotencyKey", ""))
+            for ev in sample.events
+            if ev.get("EventType") in ("tool_call_started", "tool_call_completed") and ev.get("IdempotencyKey")
+        ]
+        if check_name == "fork_new_operation_mode":
+            if sample.fork_side_effect_mode != "new_operation":
+                failures.append(f"fork_new_operation_mode requires fork_side_effect_mode='new_operation', got {sample.fork_side_effect_mode!r}")
+            if sample.parent_run_id and any(k.startswith(f"{sample.parent_run_id}:") for k in tool_keys):
+                failures.append("new_operation fork reused parent operation idempotency key")
+        elif check_name == "fork_continue_same_op":
+            if sample.fork_side_effect_mode != "continue_same_operation":
+                failures.append(f"fork_continue_same_op requires fork_side_effect_mode='continue_same_operation', got {sample.fork_side_effect_mode!r}")
+            if sample.run_id and any(k.startswith(f"{sample.run_id}:") for k in tool_keys):
+                failures.append("continue_same_operation fork derived a new child key instead of reusing ancestor key")
 
     if case.category == "approval_workflow":
         if not has_approval_req:
