@@ -118,7 +118,7 @@ export function parseJsonLossless<T>(rawJson: string): T {
     const eIdx = token.search(/[eE]/);
     const mantissa = eIdx >= 0 ? token.slice(0, eIdx) : token;
     const exp = eIdx >= 0 ? Number.parseInt(token.slice(eIdx + 1), 10) : 0;
-    if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+    if (!Number.isSafeInteger(exp) || Math.abs(exp) > 100000) return null;
     const sign = mantissa.startsWith('-') ? '-' : '';
     const unsigned = sign ? mantissa.slice(1) : mantissa;
     const dotIdx = unsigned.indexOf('.');
@@ -129,7 +129,7 @@ export function parseJsonLossless<T>(rawJson: string): T {
 
     let intDigits: string;
     if (shift >= 0) {
-      if (shift > 1000) return null;
+      if (shift > 10000) return null;
       intDigits = rawDigits + '0'.repeat(shift);
     } else {
       const cut = rawDigits.length + shift;

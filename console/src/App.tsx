@@ -70,10 +70,26 @@ export default function App() {
   const [diffResult, setDiffResult] = useState<RunDiffResult | null>(null);
   const runsReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
+  const forkPreviewReqSeqRef = useRef(0);
+  const forkModalActiveRef = useRef(false);
   const selectedIdRef = useRef(selectedId);
   const compareRunIdRef = useRef(compareRunId);
   selectedIdRef.current = selectedId;
   compareRunIdRef.current = compareRunId;
+
+  function selectRunId(nextId: string) {
+    selectedIdRef.current = nextId;
+    setSelectedId(nextId);
+  }
+
+  function closeForkModal() {
+    forkPreviewReqSeqRef.current++;
+    forkModalActiveRef.current = false;
+    setForkTargetCkpt(null);
+    setForkPreview(null);
+    setForkPreviewError('');
+    setForkPreviewLoading(false);
+  }
 
   const canFork = auth.role === 'operator' || auth.role === 'admin';
   const canViewCheckpoints = auth.role === 'operator' || auth.role === 'admin';
@@ -87,7 +103,9 @@ export default function App() {
       if (reqSeq !== runsReqSeqRef.current) return;
       setRuns(list);
       setEvalReports(reports);
-      const nextId = preferredId ?? (list.some((r) => r.ID === selectedId) ? selectedId : list[0]?.ID ?? '');
+      const currentSelected = selectedIdRef.current;
+      const nextId = preferredId ?? (list.some((r) => r.ID === currentSelected) ? currentSelected : list[0]?.ID ?? '');
+      selectedIdRef.current = nextId;
       setSelectedId(nextId);
       setCompareRunId((prev) => {
         const candidate = preferredCompareId ?? prev;
@@ -183,6 +201,8 @@ export default function App() {
 
   async function openForkModal(ckpt: CheckpointRecord) {
     if (!detail) return;
+    const reqSeq = ++forkPreviewReqSeqRef.current;
+    forkModalActiveRef.current = true;
     const runId = detail.run.ID;
     setForkTargetCkpt(ckpt);
     setForkPreview(null);
@@ -194,13 +214,17 @@ export default function App() {
     setForkPromptVer(detail.run.PromptVersion ? `${detail.run.PromptVersion}-fork` : 'v2');
     try {
       const preview = await getForkPreview(auth, runId, ckpt.ID);
-      setForkPreview((prev) => (prev === null ? preview : preview));
+      if (reqSeq !== forkPreviewReqSeqRef.current || !forkModalActiveRef.current) return;
+      setForkPreview(preview);
     } catch (err) {
+      if (reqSeq !== forkPreviewReqSeqRef.current || !forkModalActiveRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setForkPreviewError(msg);
       setErrorMsg(msg);
     } finally {
-      setForkPreviewLoading(false);
+      if (reqSeq === forkPreviewReqSeqRef.current && forkModalActiveRef.current) {
+        setForkPreviewLoading(false);
+      }
     }
   }
 
@@ -218,8 +242,7 @@ export default function App() {
         overridesJson: forkOverrides,
         idempotencyKey: forkIdempotencyKey,
       });
-      setForkTargetCkpt(null);
-      setForkPreview(null);
+      closeForkModal();
       setDiffResult(null);
       setTraceFilter('');
       await refreshRuns(parentId, forked.ID, '');
@@ -331,7 +354,7 @@ export default function App() {
             <div
               key={r.ID}
               className={`run-item ${r.ID === selectedId ? 'active' : ''}`}
-              onClick={() => setSelectedId(r.ID)}
+              onClick={() => selectRunId(r.ID)}
             >
               <div className="row">
                 <span className="mono">{r.ID.slice(0, 8)}</span>
@@ -772,7 +795,7 @@ export default function App() {
             </label>
 
             <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button className="secondary" onClick={() => setForkTargetCkpt(null)}>
+              <button className="secondary" onClick={closeForkModal}>
                 Cancel
               </button>
               <button disabled={!canSubmitFork} onClick={() => void submitFork()}>

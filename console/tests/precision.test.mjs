@@ -191,3 +191,25 @@ test('buildSpanTreeRows builds ParentSpanID DAG hierarchy cleanly and handles cy
     ]
   );
 });
+
+test('parseJsonLossless handles e-1001 extreme negative exponent integers and api omits plain UTF-8 headers with Bearer', async () => {
+  const bigDigits = '9007199254740993' + '0'.repeat(1001) + 'e-1001';
+  const parsed = parseJsonLossless(`{"order_id":${bigDigits}}`);
+  assert.equal(parsed.order_id, 9007199254740993n);
+
+  const origFetch = globalThis.fetch;
+  const seenHeaders = [];
+  globalThis.fetch = async (_url, init) => {
+    seenHeaders.push(init?.headers);
+    return new Response(JSON.stringify({ runs: [] }), { status: 200 });
+  };
+  try {
+    await listRuns({ tenantId: '租户-中文', role: 'admin', subject: '用户-甲', bearerToken: 'tok-utf8' });
+    assert.equal(seenHeaders[0].Authorization, 'Bearer tok-utf8');
+    assert.equal(seenHeaders[0]['X-Tenant-ID'], undefined);
+    await listRuns({ tenantId: '租户-中文', role: 'admin', subject: '用户-甲', bearerToken: '' });
+    assert.ok(seenHeaders[1]['X-Tenant-ID'].startsWith('b64utf8:'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

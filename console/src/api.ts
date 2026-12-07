@@ -11,15 +11,31 @@ import { parseJsonLossless, serializeWithRawJsonField } from './jsonPrecision.ts
 
 const API_BASE = (import.meta as { env?: { VITE_API_BASE?: string } }).env?.VITE_API_BASE ?? '';
 
+function encodeAsciiHeaderValue(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0xff) {
+      const bytes = new TextEncoder().encode(value);
+      let bin = '';
+      for (let j = 0; j < bytes.length; j++) {
+        bin += String.fromCharCode(bytes[j]);
+      }
+      const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      return `b64utf8:${b64}`;
+    }
+  }
+  return value;
+}
+
 async function request<T>(path: string, auth: AuthContext, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Tenant-ID': auth.tenantId,
-    'X-Role': auth.role,
-    'X-Subject': auth.subject,
   };
   if (auth.bearerToken && auth.bearerToken.trim()) {
     headers['Authorization'] = `Bearer ${auth.bearerToken.trim()}`;
+  } else {
+    headers['X-Tenant-ID'] = encodeAsciiHeaderValue(auth.tenantId);
+    headers['X-Role'] = auth.role;
+    headers['X-Subject'] = encodeAsciiHeaderValue(auth.subject);
   }
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
