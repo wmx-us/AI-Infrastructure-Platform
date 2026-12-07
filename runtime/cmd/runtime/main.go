@@ -208,8 +208,18 @@ func newRuntimePool(
 		shouldRunPlan := acq.Run.ForkedFromCheckpointID == "" || sourceStep == "" || sourceStep == "plan_step"
 		shouldRunTool := shouldRunPlan || sourceStep == "tool_step"
 
-		planDone, planRespContent := findCompletedLLMStep(existingEvents, "plan_step")
-		if shouldRunPlan && !planDone {
+		planDone, planHasContent, planRespContent, planEv := findCompletedLLMStep(existingEvents, "plan_step")
+		if planDone {
+			if !planHasContent {
+				err := fmt.Errorf("%w: legacy plan_step event missing persisted content", domain.ErrNeedsReconciliation)
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+			if err := ensureLLMSpanForStep(execCtx, s, rec, rootSpan.SpanID(), acq.Run, "plan_step", planEv); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+		} else if shouldRunPlan {
 			// Save pre-step checkpoint strictly BEFORE plan_step events.
 			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
 				RunID:        acq.Run.ID,
@@ -230,6 +240,13 @@ func newRuntimePool(
 				return err
 			}
 			planRespContent = resp.Content
+		} else {
+			var err error
+			planRespContent, err = resolveAncestorPlanContent(execCtx, s, acq.Run)
+			if err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
 		}
 
 		// Approval gate for high-risk ticket_agent operations (before executing side-effect tool_step).
@@ -264,7 +281,17 @@ func newRuntimePool(
 		}
 
 		receipt := findCompletedToolReceipt(existingEvents, "tool_step")
-		toolIdemKey := store.ResolveEffectiveToolKey(execCtx, s, acq.Run, "tool_step")
+		if receipt != nil {
+			if err := ensureToolSpanForStep(execCtx, s, rec, rootSpan.SpanID(), acq.Run, "tool_step", existingEvents); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+		}
+		toolIdemKey, keyErr := store.ResolveEffectiveToolKey(execCtx, s, acq.Run, "tool_step")
+		if keyErr != nil {
+			_, _ = rootSpan.Finish(execCtx, 0, 0, 0, keyErr, nil)
+			return keyErr
+		}
 		if shouldRunTool && receipt == nil {
 			// Save pre-step checkpoint in its own transaction strictly BEFORE step_started.
 			if _, err := s.CommitTransaction(execCtx, store.CommitRequest{
@@ -309,7 +336,10 @@ func newRuntimePool(
 					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 					StartedAt: toolStart,
 				})
-				_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, map[string]any{"cost_status": "priced"})
+				if _, spanErr := toolSpan.Finish(execCtx, 0, 0, 50, err, map[string]any{"cost_status": "priced"}); spanErr != nil {
+					_, _ = rootSpan.Finish(execCtx, 0, 0, 0, spanErr, nil)
+					return spanErr
+				}
 			} else if err != nil && !execRes.ReusedReceipt {
 				toolSpan := rec.Start(telemetry.SpanInput{
 					RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
@@ -317,7 +347,10 @@ func newRuntimePool(
 					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 					StartedAt: toolStart,
 				})
-				_, _ = toolSpan.Finish(execCtx, 0, 0, 0, err, map[string]any{"cost_status": "not_executed"})
+				if _, spanErr := toolSpan.Finish(execCtx, 0, 0, 0, err, map[string]any{"cost_status": "not_executed"}); spanErr != nil {
+					_, _ = rootSpan.Finish(execCtx, 0, 0, 0, spanErr, nil)
+					return spanErr
+				}
 			}
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
@@ -326,8 +359,18 @@ func newRuntimePool(
 			receipt = execRes.Receipt
 		}
 
-		synthDone, synthContent := findCompletedLLMStep(existingEvents, "synthesize_step")
-		if !synthDone {
+		synthDone, synthHasContent, synthContent, synthEv := findCompletedLLMStep(existingEvents, "synthesize_step")
+		if synthDone {
+			if !synthHasContent {
+				err := fmt.Errorf("%w: legacy synthesize_step event missing persisted content", domain.ErrNeedsReconciliation)
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+			if err := ensureLLMSpanForStep(execCtx, s, rec, rootSpan.SpanID(), acq.Run, "synthesize_step", synthEv); err != nil {
+				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+				return err
+			}
+		} else {
 			synthResp, err := runSynthesizeStep(execCtx, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
@@ -634,18 +677,148 @@ func (d *cliEchoDriver) Lookup(_ context.Context, _ recovery.ToolRequest) recove
 	return recovery.LookupOutcome{Status: recovery.LookupStatusConfirmedAbsent}
 }
 
-func findCompletedLLMStep(events []domain.Event, stepName string) (bool, string) {
+func findCompletedLLMStep(events []domain.Event, stepName string) (found bool, hasContentField bool, content string, ev domain.Event) {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].EventType == domain.EventLLMCallCompleted && events[i].StepName == stepName {
 			if obj := decodeObjectUseNumber(events[i].Payload); obj != nil {
 				if c, ok := obj["content"].(string); ok {
-					return true, c
+					return true, true, c, events[i]
 				}
 			}
-			return true, ""
+			return true, false, "", events[i]
 		}
 	}
-	return false, ""
+	return false, false, "", domain.Event{}
+}
+
+func resolveAncestorPlanContent(ctx context.Context, st store.RunStore, run domain.Run) (string, error) {
+	cur := run
+	visited := map[string]bool{cur.ID: true}
+	for cur.ParentRunID != "" && !visited[cur.ParentRunID] {
+		visited[cur.ParentRunID] = true
+		parent, err := st.GetRun(ctx, cur.ParentRunID)
+		if err != nil {
+			return "", err
+		}
+		evs, err := st.ListEvents(ctx, parent.ID)
+		if err != nil {
+			return "", err
+		}
+		if found, hasContent, content, _ := findCompletedLLMStep(evs, "plan_step"); found {
+			if !hasContent {
+				return "", fmt.Errorf("%w: legacy ancestor plan_step event missing persisted content on %s", domain.ErrNeedsReconciliation, parent.ID)
+			}
+			return content, nil
+		}
+		cur = parent
+	}
+	return "", nil
+}
+
+func jsonNumberInt64(v any) int64 {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i
+		}
+	case int64:
+		return x
+	case float64:
+		return int64(x)
+	}
+	return 0
+}
+
+func ensureLLMSpanForStep(
+	ctx context.Context,
+	st store.RunStore,
+	rec *telemetry.Recorder,
+	parentSpanID string,
+	run domain.Run,
+	stepName string,
+	ev domain.Event,
+) error {
+	spans, err := st.ListSpans(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	for _, sp := range spans {
+		if sp.SpanKind == domain.SpanKindLLM && sp.StepName == stepName {
+			return nil
+		}
+	}
+	obj := decodeObjectUseNumber(ev.Payload)
+	inTok := jsonNumberInt64(obj["input_tokens"])
+	outTok := jsonNumberInt64(obj["output_tokens"])
+	costMicros := jsonNumberInt64(obj["cost_micros"])
+	costStatus, _ := obj["cost_status"].(string)
+	if costStatus == "" {
+		computed, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), run.ModelID, run.PricingVersion, inTok, outTok)
+		costMicros = computed
+		if known {
+			costStatus = "priced"
+		} else {
+			costStatus = "unknown_pricing"
+		}
+	}
+	span := rec.Start(telemetry.SpanInput{
+		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
+		ParentSpanID: parentSpanID, Name: "gen_ai.chat", Kind: domain.SpanKindLLM,
+		StepName: stepName, GenAISystem: "recovered_from_event",
+		ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
+		StartedAt: ev.CreatedAt,
+	})
+	_, finishErr := span.Finish(ctx, inTok, outTok, costMicros, nil, map[string]any{
+		"cost_status":    costStatus,
+		"execution_mode": "span_backfill",
+	})
+	return finishErr
+}
+
+func ensureToolSpanForStep(
+	ctx context.Context,
+	st store.RunStore,
+	rec *telemetry.Recorder,
+	parentSpanID string,
+	run domain.Run,
+	stepName string,
+	events []domain.Event,
+) error {
+	hasOwnStart := false
+	var compEv *domain.Event
+	for i := range events {
+		if events[i].StepName != stepName {
+			continue
+		}
+		if events[i].EventType == domain.EventToolCallStarted {
+			hasOwnStart = true
+		} else if events[i].EventType == domain.EventToolCallCompleted {
+			compEv = &events[i]
+		}
+	}
+	if !hasOwnStart || compEv == nil {
+		return nil
+	}
+	spans, err := st.ListSpans(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	for _, sp := range spans {
+		if sp.SpanKind == domain.SpanKindTool && sp.StepName == stepName {
+			return nil
+		}
+	}
+	toolSpan := rec.Start(telemetry.SpanInput{
+		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
+		ParentSpanID: parentSpanID, Name: "tool.echo", Kind: domain.SpanKindTool,
+		StepName: stepName, ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
+		StartedAt: compEv.CreatedAt,
+	})
+	_, finishErr := toolSpan.Finish(ctx, 0, 0, 50, nil, map[string]any{
+		"cost_status":    "priced",
+		"execution_mode": "span_backfill",
+	})
+	return finishErr
 }
 
 func findCompletedToolReceipt(events []domain.Event, stepName string) map[string]any {
@@ -687,20 +860,30 @@ func decodeObjectUseNumber(raw json.RawMessage) map[string]any {
 	return out
 }
 
+func isReadOnlyAction(action string) bool {
+	lower := strings.ToLower(strings.TrimSpace(action))
+	for _, prefix := range []string{"get_", "list_", "read_", "check_", "view_", "describe_"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldRequireApproval(inputPayload json.RawMessage) bool {
 	obj := decodeObjectUseNumber(inputPayload)
 	if obj == nil {
 		return false
 	}
-	if req, ok := obj["requires_approval"].(bool); ok && req {
-		return true
+	if req, ok := obj["requires_approval"].(bool); ok {
+		return req
 	}
 	if num, ok := obj["cost_usd"].(json.Number); ok {
-		if v, err := strconv.ParseFloat(num.String(), 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(num.String(), 64); err == nil && v >= 50 {
 			return true
 		}
 	}
-	if action, ok := obj["action"].(string); ok && strings.TrimSpace(action) != "" {
+	if action, ok := obj["action"].(string); ok && strings.TrimSpace(action) != "" && !isReadOnlyAction(action) {
 		return true
 	}
 	return false
@@ -716,6 +899,7 @@ func buildFinalRunOutput(
 	out := make(map[string]any)
 	protected := map[string]bool{
 		"tool":              true,
+		"ticket_id":         true,
 		"idempotency_key":   true,
 		"executed_at":       true,
 		"approval_decision": true,

@@ -250,6 +250,38 @@ func ProjectRunForRole(run domain.Run, p domain.Principal) domain.Run {
 	return run
 }
 
+// ProjectEventsForRole scrubs checkpoint-derived tool payloads AND LLM output content
+// on detail reads when the caller lacks ActionViewCheckpoints.
+func ProjectEventsForRole(events []domain.Event, p domain.Principal, tenantID string) []domain.Event {
+	if Authorize(p, ActionViewCheckpoints, tenantID) == nil {
+		return events
+	}
+	out := make([]domain.Event, len(events))
+	for i, ev := range events {
+		out[i] = ev
+		switch ev.EventType {
+		case domain.EventToolCallStarted, domain.EventToolCallCompleted:
+			out[i].Payload = json.RawMessage(`{"_redacted":"requires checkpoint view permission"}`)
+		case domain.EventLLMCallCompleted:
+			if len(ev.Payload) == 0 {
+				continue
+			}
+			var obj map[string]any
+			dec := json.NewDecoder(bytes.NewReader(ev.Payload))
+			dec.UseNumber()
+			if err := dec.Decode(&obj); err == nil && obj != nil {
+				if _, ok := obj["content"]; ok {
+					delete(obj, "content")
+					if b, mErr := json.Marshal(obj); mErr == nil {
+						out[i].Payload = b
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // ProjectRunForEvalExport strips snapshot-derived input_payload and fork_overrides when
 // the caller lacks ActionViewCheckpoints, keeping eval-relevant outputs sanitized (ADR-0011, ADR-0012).
 func ProjectRunForEvalExport(run domain.Run, p domain.Principal) domain.Run {

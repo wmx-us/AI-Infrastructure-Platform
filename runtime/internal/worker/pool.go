@@ -144,6 +144,25 @@ func (p *Pool) StepOnce(ctx context.Context, workerID string) (bool, error) {
 				},
 			})
 		}
+	} else if err != nil && (errors.Is(err, domain.ErrAmbiguousToolKey) || errors.Is(err, domain.ErrNeedsReconciliation)) && ctx.Err() == nil {
+		if cur, getErr := p.store.GetRun(ctx, acq.Run.ID); getErr == nil && cur.Status == domain.RunStatusRunning {
+			reconcile := domain.RunStatusNeedsReconciliation
+			_, _ = p.store.CommitTransaction(ctx, store.CommitRequest{
+				RunID:        acq.Run.ID,
+				WorkerID:     workerID,
+				FencingToken: acq.FencingToken,
+				NextStatus:   &reconcile,
+				ErrorMessage: domain.SanitizeErrorMessage(err.Error()),
+				Events: []store.NewEvent{
+					{
+						EventType: domain.EventRunNeedsReconciliation,
+						Payload: domain.RedactPayload(map[string]any{
+							"reason": domain.SanitizeErrorMessage(err.Error()),
+						}),
+					},
+				},
+			})
+		}
 	}
 	return true, err
 }

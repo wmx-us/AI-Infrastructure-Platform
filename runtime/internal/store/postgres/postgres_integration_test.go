@@ -666,8 +666,8 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 7 {
-		t.Fatalf("expected 7 incremental migrations (0002..0008) after baseline adoption, got %v", applied)
+	if len(applied) != 8 {
+		t.Fatalf("expected 8 incremental migrations (0002..0009) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -1011,8 +1011,8 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 	if err != nil {
 		t.Fatalf("upgrade 0005 -> latest failed: %v", err)
 	}
-	if len(applied) != 3 {
-		t.Fatalf("expected 0006, 0007, 0008 applied, got %v", applied)
+	if len(applied) != 4 {
+		t.Fatalf("expected 0006, 0007, 0008, 0009 applied, got %v", applied)
 	}
 	st := postgres.New(db)
 	upgradedChild, err := st.GetRun(ctx, childID)
@@ -1022,8 +1022,8 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 	if upgradedChild.ForkSourceStepName != "tool_step" {
 		t.Fatalf("expected backfilled fork_source_step_name=tool_step, got %q", upgradedChild.ForkSourceStepName)
 	}
-	if key := store.ResolveEffectiveToolKey(ctx, st, upgradedChild, "tool_step"); key != parentID+":tool_step" {
-		t.Fatalf("expected upgraded legacy fork to resolve parent key %q, got %q", parentID+":tool_step", key)
+	if key, kErr := store.ResolveEffectiveToolKey(ctx, st, upgradedChild, "tool_step"); kErr != nil || key != parentID+":tool_step" {
+		t.Fatalf("expected upgraded legacy fork to resolve parent key %q, got %q err=%v", parentID+":tool_step", key, kErr)
 	}
 
 	// 2. Insert a tool_takeover_claimed event and verify downgrading 0006 succeeds without SQLSTATE 23514 AND preserves the row!
@@ -1094,12 +1094,12 @@ func TestPostgresIntegration_Recompute0006WrongInheritedKeyAndConcurrentCrossPar
 	}
 	st := postgres.New(db)
 	gotC, _ := st.GetRun(ctx, childC)
-	if k := store.ResolveEffectiveToolKey(ctx, st, gotC, "tool_step"); k != branchB+":tool_step" {
-		t.Fatalf("0008 should recompute childC inherited key to branchB %q, got %q", branchB+":tool_step", k)
+	if k, kErr := store.ResolveEffectiveToolKey(ctx, st, gotC, "tool_step"); kErr != nil || k != branchB+":tool_step" {
+		t.Fatalf("0008/0009 should recompute childC inherited key to branchB %q, got %q err=%v", branchB+":tool_step", k, kErr)
 	}
 	gotInFlight, _ := st.GetRun(ctx, inFlightC)
-	if k := store.ResolveEffectiveToolKey(ctx, st, gotInFlight, "tool_step"); k != "persisted-c-key" {
-		t.Fatalf("in-flight child must preserve persisted tool_call_started key, got %q", k)
+	if k, kErr := store.ResolveEffectiveToolKey(ctx, st, gotInFlight, "tool_step"); kErr != nil || k != "persisted-c-key" {
+		t.Fatalf("in-flight child must preserve persisted tool_call_started key, got %q err=%v", k, kErr)
 	}
 
 	// 2. Concurrent ForkRun on DIFFERENT parents with SAME idempotency_key: one succeeds, one MUST get ErrIdempotencyConflict!
@@ -1136,5 +1136,53 @@ func TestPostgresIntegration_Recompute0006WrongInheritedKeyAndConcurrentCrossPar
 	}
 	if okCount != 1 || conflictCount != 1 {
 		t.Fatalf("expected 1 success and 1 ErrIdempotencyConflict under concurrent cross-parent fork, got ok=%d conflict=%d", okCount, conflictCount)
+	}
+}
+
+func TestPostgresIntegration_0009ConflictingIntentsAlignsOnCompletedKey(t *testing.T) {
+	// Simulate 0008 DB where Run C has started(key-B), started(key-A), completed(key-A),
+	// and stale 0008 _inherited_tool_keys = key-B; then apply 0009 and fork D with continue_same_operation.
+	db, _, _ := openIsolatedTestDB(t, true, "0008")
+	migrationsDir := "../../../migrations"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var parentB, ckptB, runC, ckptC string
+	_ = db.QueryRowContext(ctx, `INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, input_payload) VALUES ('pg-09', 'th', 'tr-b', 'demo_echo', 'completed', '{}'::jsonb) RETURNING id::text`).Scan(&parentB)
+	_ = db.QueryRowContext(ctx, `INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) VALUES ($1::uuid, 'th', 'tool_step', 2, '{}'::jsonb) RETURNING id::text`, parentB).Scan(&ckptB)
+	_ = db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload)
+		VALUES ('pg-09', 'th', 'tr-c', 'demo_echo', 'completed', 4, $1::uuid, $2::uuid, 'tool_step', 'continue_same_operation', jsonb_build_object('_inherited_tool_keys', jsonb_build_object('tool_step', 'key-B')), '{}'::jsonb)
+		RETURNING id::text`, parentB, ckptB).Scan(&runC)
+	_ = db.QueryRowContext(ctx, `INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) VALUES ($1::uuid, 'th', 'tool_step', 1, '{}'::jsonb) RETURNING id::text`, runC).Scan(&ckptC)
+	_, _ = db.ExecContext(ctx, `
+		INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, tool_capability, payload) VALUES
+		($1::uuid, 2, 'tool_call_started', 'tool_step', 1, 'key-B', 'idempotent', '{}'::jsonb),
+		($1::uuid, 3, 'tool_call_started', 'tool_step', 2, 'key-A', 'idempotent', '{}'::jsonb),
+		($1::uuid, 4, 'tool_call_completed', 'tool_step', 2, 'key-A', 'idempotent', '{"receipt":{"ticket_id":"T-A"}}'::jsonb)
+	`, runC)
+
+	if _, err := migrate.Up(ctx, db, migrationsDir, ""); err != nil {
+		t.Fatalf("upgrade 0008 -> 0009 failed: %v", err)
+	}
+	st := postgres.New(db)
+	gotC, err := st.GetRun(ctx, runC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inh := store.ExtractInheritedToolKeys(gotC.ForkOverrides)["tool_step"]; inh != "key-A" {
+		t.Fatalf("0009 should align runC _inherited_tool_keys to confirmed key-A, got %q", inh)
+	}
+	forkD, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: runC, CheckpointID: ckptC, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inhD := store.ExtractInheritedToolKeys(forkD.ForkOverrides)["tool_step"]; inhD != "key-A" {
+		t.Fatalf("forkD should inherit confirmed key-A, got %q", inhD)
+	}
+	if effD, err := store.ResolveEffectiveToolKey(ctx, st, forkD, "tool_step"); err != nil || effD != "key-A" {
+		t.Fatalf("forkD effective key should match inherited key-A, got %q err=%v", effD, err)
 	}
 }

@@ -186,12 +186,7 @@ func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// Hide checkpoint-derived step payloads on events for roles without ActionViewCheckpoints.
-		for i := range events {
-			if events[i].EventType == domain.EventToolCallStarted || events[i].EventType == domain.EventToolCallCompleted {
-				events[i].Payload = json.RawMessage(`{"_redacted":"requires checkpoint view permission"}`)
-			}
-		}
+		events = auth.ProjectEventsForRole(events, p, run.TenantID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -369,12 +364,21 @@ func (s *Server) handleEvalExport(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	ancestorChain, incompleteSpans, err := store.ComputeExportLineageChain(r.Context(), s.store, run, spans)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if incompleteSpans {
+		ancestorPrefix.PricingStatus = "incomplete_spans"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":                 auth.ProjectRunForEvalExport(run, p),
 		"events":              auth.ProjectEventsForEvalExport(events, p, run.TenantID),
 		"spans":               auth.ProjectSpansForEvalExport(spans, p, run.TenantID),
 		"ancestor_prefix":     ancestorPrefix,
 		"checkpoint_prefixes": ckptPrefixes,
+		"ancestor_chain":      ancestorChain,
 	})
 }
 
@@ -518,7 +522,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, domain.ErrIdempotencyConflict):
+	case errors.Is(err, domain.ErrIdempotencyConflict), errors.Is(err, domain.ErrAmbiguousToolKey), errors.Is(err, domain.ErrNeedsReconciliation):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrInvalidJSON), errors.Is(err, domain.ErrInvalidCheckpoint), errors.Is(err, domain.ErrInvalidForkMode), errors.Is(err, domain.ErrInvalidApprovalState), errors.Is(err, domain.ErrInvalidTaskType):
 		writeError(w, http.StatusBadRequest, err.Error())

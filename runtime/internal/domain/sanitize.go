@@ -15,7 +15,7 @@ var eventFieldAllowlist = map[EventType]map[string]struct{}{
 	EventLeaseRenewed:           keySet("lease_expires_at", "lease_ttl_ms"),
 	EventStepStarted:            keySet("step", "attempt"),
 	EventLLMCallStarted:         keySet("model_id", "prompt_version", "attempt"),
-	EventLLMCallCompleted:       keySet("model_id", "prompt_version", "input_tokens", "output_tokens", "latency_ms", "content"),
+	EventLLMCallCompleted:       keySet("model_id", "prompt_version", "input_tokens", "output_tokens", "latency_ms", "content", "cost_micros", "cost_status"),
 	EventLLMCallRetrying:        keySet("attempt", "delay_ms", "status_code", "reason"),
 	EventToolCallStarted:        keySet("tool_name", "args", "auth_ref"),
 	EventToolTakeoverClaimed:    keySet("tool_name", "strategy", "from_fencing_token"),

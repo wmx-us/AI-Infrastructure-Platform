@@ -108,6 +108,8 @@ var (
 	ErrNotFound = errors.New("resource not found")
 	// ErrNeedsReconciliation indicates an ambiguous side-effect requires manual/async reconciliation.
 	ErrNeedsReconciliation = errors.New("step requires external reconciliation")
+	// ErrAmbiguousToolKey indicates multiple conflicting tool operation keys were found in lineage history.
+	ErrAmbiguousToolKey = errors.New("ambiguous tool operation key requires reconciliation")
 	// ErrInvalidJSON indicates malformed JSON or unexpected top-level JSON structure at the persistence boundary.
 	ErrInvalidJSON = errors.New("invalid JSON payload")
 	// ErrToolInFlight indicates the same tool operation is currently executing under the same valid lease.

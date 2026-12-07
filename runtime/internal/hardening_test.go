@@ -535,8 +535,8 @@ func TestHardening2_PreIntentForkKeys_GenMixIsolation_AndPreviewPrediction(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := store.ResolveEffectiveToolKey(ctx, st, forkContinue, "tool_step"); got != gen1.ID+":tool_step" {
-		t.Fatalf("expected pre-intent continue_same_operation key %q, got %q", gen1.ID+":tool_step", got)
+	if got, kErr := store.ResolveEffectiveToolKey(ctx, st, forkContinue, "tool_step"); kErr != nil || got != gen1.ID+":tool_step" {
+		t.Fatalf("expected pre-intent continue_same_operation key %q, got %q err=%v", gen1.ID+":tool_step", got, kErr)
 	}
 
 	// Gen 1 -> Gen 2 (new_operation) -> Gen 3 (continue_same_operation before Gen 2 writes tool_call_started):
@@ -566,8 +566,8 @@ func TestHardening2_PreIntentForkKeys_GenMixIsolation_AndPreviewPrediction(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := store.ResolveEffectiveToolKey(ctx, st, gen3, "tool_step"); got != gen2.ID+":tool_step" {
-		t.Fatalf("gen3 should inherit gen2 key %q (not gen1), got %q", gen2.ID+":tool_step", got)
+	if got, kErr := store.ResolveEffectiveToolKey(ctx, st, gen3, "tool_step"); kErr != nil || got != gen2.ID+":tool_step" {
+		t.Fatalf("gen3 should inherit gen2 key %q (not gen1), got %q err=%v", gen2.ID+":tool_step", got, kErr)
 	}
 }
 
@@ -770,8 +770,8 @@ func TestHardening3_InFlightKeyPreserved_CrossBoundarySiblings_FailedPreview_Usa
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if key := store.ResolveEffectiveToolKey(ctx, st, grandC, "tool_step"); key != "persisted-in-flight-b-key" {
-		t.Fatalf("expected persisted in-flight tool key, got %q", key)
+	if key, kErr := store.ResolveEffectiveToolKey(ctx, st, grandC, "tool_step"); kErr != nil || key != "persisted-in-flight-b-key" {
+		t.Fatalf("expected persisted in-flight tool key, got %q err=%v", key, kErr)
 	}
 
 	// 2. Cross-boundary siblings: sibPlan forked at plan_step (570/700) vs sibTool forked at tool_step (266/270 + 304/430 ancestor).
@@ -863,5 +863,184 @@ func TestHardening3_InFlightKeyPreserved_CrossBoundarySiblings_FailedPreview_Usa
 	uEvs, _ := st.ListEvents(ctx, runUsage.ID)
 	if len(uEvs) < 2 || !strings.Contains(string(uEvs[len(uEvs)-1].Payload), "VENDOR-99") {
 		t.Fatalf("expected llm_call_completed to persist content for recovery, got %+v", uEvs)
+	}
+}
+
+type failingListEventsStore struct {
+	store.RunStore
+	failRunID string
+}
+
+func (f failingListEventsStore) ListEvents(ctx context.Context, runID string) ([]domain.Event, error) {
+	if runID == f.failRunID {
+		return nil, errors.New("injected list events failure")
+	}
+	return f.RunStore.ListEvents(ctx, runID)
+}
+
+func TestHardening4_ConflictingKeysAmbiguity_MultiHopLCA_MissingSpans_IdemPayloadAndViewerContent(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+
+	// 1. Run with conflicting started(B), started(A), completed(A) must resolve to confirmed A
+	//    across BOTH ForkRun (_inherited_tool_keys) and ResolveEffectiveToolKey.
+	parentC, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th", TraceID: "tr-c", TaskType: "demo_echo",
+		IdempotencyKey: "c-root-idem", InputPayload: json.RawMessage(`{"order_id":301}`), PricingVersion: "2026-12",
+	})
+	acqC, _ := st.AcquireOrTakeoverLease(ctx, "w-c", 30*time.Second, "demo_echo")
+	ckptC, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: parentC.ID, WorkerID: "w-c", FencingToken: acqC.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: parentC.InputPayload},
+	})
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: parentC.ID, WorkerID: "w-c", FencingToken: acqC.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "key-B", Payload: json.RawMessage(`{"tool_name":"echo_tool"}`)},
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "key-A", Payload: json.RawMessage(`{"tool_name":"echo_tool"}`)},
+			{EventType: domain.EventToolCallCompleted, StepName: "tool_step", IdempotencyKey: "key-A", Payload: json.RawMessage(`{"receipt":{"ticket_id":"T-A"}}`)},
+		},
+	})
+	forkD, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: parentC.ID, CheckpointID: ckptC.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inh := store.ExtractInheritedToolKeys(forkD.ForkOverrides)["tool_step"]; inh != "key-A" {
+		t.Fatalf("expected forkD inherited key key-A, got %q", inh)
+	}
+	if eff, err := store.ResolveEffectiveToolKey(ctx, st, forkD, "tool_step"); err != nil || eff != "key-A" {
+		t.Fatalf("expected forkD effective key key-A, got %q err=%v", eff, err)
+	}
+
+	// 2. Unconfirmed ambiguous started keys (started(B), started(C), 0 completed) fail loudly with ErrAmbiguousToolKey.
+	ambigRun, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th", TraceID: "tr-amb", TaskType: "demo_echo"})
+	acqAmb, _ := st.AcquireOrTakeoverLease(ctx, "w-amb", 30*time.Second, "demo_echo")
+	for acqAmb.Run.ID != ambigRun.ID {
+		acqAmb, _ = st.AcquireOrTakeoverLease(ctx, "w-amb", 30*time.Second, "demo_echo")
+	}
+	ckAmb, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambigRun.ID, WorkerID: "w-amb", FencingToken: acqAmb.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambigRun.ID, WorkerID: "w-amb", FencingToken: acqAmb.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "amb-B", Payload: json.RawMessage(`{}`)},
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "amb-C", Payload: json.RawMessage(`{}`)},
+		},
+	})
+	if _, err := store.ResolveEffectiveToolKey(ctx, st, ambigRun, "tool_step"); !errors.Is(err, domain.ErrAmbiguousToolKey) {
+		t.Fatalf("expected ErrAmbiguousToolKey on ambiguous run, got %v", err)
+	}
+	if _, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: ambigRun.ID, CheckpointID: ckAmb.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	}); !errors.Is(err, domain.ErrAmbiguousToolKey) {
+		t.Fatalf("expected ForkRun(continue_same_operation) on ambiguous parent to return ErrAmbiguousToolKey, got %v", err)
+	}
+
+	// 3. Transient ListEvents error on ResolveEffectiveToolKey does NOT fall back to parent key.
+	if _, err := store.ResolveEffectiveToolKey(ctx, failingListEventsStore{RunStore: st, failRunID: forkD.ID}, forkD, "tool_step"); err == nil {
+		t.Fatal("expected ResolveEffectiveToolKey to propagate ListEvents error instead of falling back")
+	}
+
+	// 4. CreateRun with same idempotency_key + mutated InputPayload or PricingVersion fails with ErrIdempotencyConflict.
+	if _, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th", TraceID: "tr-c2", TaskType: "demo_echo",
+		IdempotencyKey: "c-root-idem", InputPayload: json.RawMessage(`{"order_id":302}`), PricingVersion: "2026-12",
+	}); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict when input_payload mutates, got %v", err)
+	}
+	if _, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th", TraceID: "tr-c3", TaskType: "demo_echo",
+		IdempotencyKey: "c-root-idem", InputPayload: json.RawMessage(`{"order_id":301}`), PricingVersion: "2026-11",
+	}); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict when pricing_version mutates, got %v", err)
+	}
+
+	// 5. Multi-hop root -> grandchild AND grandchild -> root AND cross-parent LCA cousins all align at 570/700 delta 0.
+	stLineage := memory.New(nil)
+	recLineage := telemetry.NewRecorder(stLineage, newFakeClock().Now)
+	mustAcquireID := func(targetID, wid string) *store.LeaseAcquisition {
+		t.Helper()
+		for i := 0; i < 16; i++ {
+			acq, err := stLineage.AcquireOrTakeoverLease(ctx, wid, 30*time.Second, "demo_echo")
+			if err != nil {
+				t.Fatalf("acquire failed waiting for %s: %v", targetID, err)
+			}
+			if acq.Run.ID == targetID {
+				return acq
+			}
+		}
+		t.Fatalf("did not acquire target run %s", targetID)
+		return nil
+	}
+
+	rootA, _, _ := stLineage.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th", TraceID: "tr-ga", TaskType: "demo_echo"})
+	acqA := mustAcquireID(rootA.ID, "w-ga")
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: rootA.ID, TenantID: "t1", TraceID: "tr-ga", Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	ckATool, _ := stLineage.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w-ga", FencingToken: acqA.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: rootA.ID, TenantID: "t1", TraceID: "tr-ga", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: rootA.ID, TenantID: "t1", TraceID: "tr-ga", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	b1, _, _ := stLineage.ForkRun(ctx, store.ForkRunInput{ParentRunID: rootA.ID, CheckpointID: ckATool.Checkpoint.ID})
+	acqB1 := mustAcquireID(b1.ID, "w-b1")
+	ckB1Tool, _ := stLineage.CommitTransaction(ctx, store.CommitRequest{
+		RunID: b1.ID, WorkerID: "w-b1", FencingToken: acqB1.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	c1, _, _ := stLineage.ForkRun(ctx, store.ForkRunInput{ParentRunID: b1.ID, CheckpointID: ckB1Tool.Checkpoint.ID})
+	acqC1 := mustAcquireID(c1.ID, "w-c1")
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: c1.ID, TenantID: "t1", TraceID: "tr-c1", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: c1.ID, TenantID: "t1", TraceID: "tr-c1", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	b2, _, _ := stLineage.ForkRun(ctx, store.ForkRunInput{ParentRunID: rootA.ID, CheckpointID: ckATool.Checkpoint.ID})
+	acqB2 := mustAcquireID(b2.ID, "w-b2")
+	ckB2Tool, _ := stLineage.CommitTransaction(ctx, store.CommitRequest{
+		RunID: b2.ID, WorkerID: "w-b2", FencingToken: acqB2.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	c2, _, _ := stLineage.ForkRun(ctx, store.ForkRunInput{ParentRunID: b2.ID, CheckpointID: ckB2Tool.Checkpoint.ID})
+	_ = mustAcquireID(c2.ID, "w-c2")
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: c2.ID, TenantID: "t1", TraceID: "tr-c2", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recLineage.Start(telemetry.SpanInput{RunID: c2.ID, TenantID: "t1", TraceID: "tr-c2", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	for _, pair := range [][2]string{{rootA.ID, c1.ID}, {c1.ID, rootA.ID}, {c1.ID, c2.ID}} {
+		d, dErr := stLineage.DiffRuns(ctx, pair[0], pair[1])
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		if d.Mode != "fork_aligned" || d.DeltaPostFork.CostMicros != 0 || d.EffectiveTotal.CostMicros != 570 || (d.EffectiveTotal.InputTokens+d.EffectiveTotal.OutputTokens) != 700 {
+			t.Fatalf("multi-hop/LCA diff failed for %v: %+v", pair, d)
+		}
+	}
+
+	// 6. Missing LLM span when llm_call_completed event exists sets PricingStatus="incomplete_spans".
+	_, _ = stLineage.CommitTransaction(ctx, store.CommitRequest{
+		RunID: c1.ID, WorkerID: "w-c1", FencingToken: acqC1.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"content":"secret-plan"}`)},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: json.RawMessage(`{"content":"ok"}`)},
+		},
+	})
+	dInc, err := stLineage.DiffRuns(ctx, rootA.ID, c1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dInc.PricingStatus != "incomplete_spans" {
+		t.Fatalf("expected incomplete_spans when llm_call_completed exceeds llm spans, got %q", dInc.PricingStatus)
+	}
+
+	// 7. ProjectEventsForRole hides EventLLMCallCompleted content from viewer without ActionViewCheckpoints.
+	c1Evs, _ := stLineage.ListEvents(ctx, c1.ID)
+	viewerEvs := auth.ProjectEventsForRole(c1Evs, domain.Principal{TenantID: "t1", Role: domain.RoleViewer, Subject: "v"}, "t1")
+	for _, ev := range viewerEvs {
+		if ev.EventType == domain.EventLLMCallCompleted && strings.Contains(string(ev.Payload), "secret-plan") {
+			t.Fatalf("expected viewer event projection to strip LLM content, got %s", string(ev.Payload))
+		}
 	}
 }

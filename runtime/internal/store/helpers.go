@@ -21,7 +21,8 @@ func ValidateForkMode(mode domain.ForkSideEffectMode) (domain.ForkSideEffectMode
 }
 
 // ValidateIdempotentMatch verifies that reusing an existing idempotency_key matches
-// the original run's parent lineage, checkpoint, fork mode, task type, model, and prompt.
+// the original run's parent lineage, checkpoint, fork mode, task type, model, prompt,
+// pricing_version, and canonical input/override payloads.
 func ValidateIdempotentMatch(existing domain.Run, in CreateRunInput) error {
 	mode, err := ValidateForkMode(in.ForkSideEffectMode)
 	if err != nil {
@@ -41,30 +42,92 @@ func ValidateIdempotentMatch(existing domain.Run, in CreateRunInput) error {
 	if in.PromptVersion != "" && existing.PromptVersion != "" && existing.PromptVersion != in.PromptVersion {
 		return fmt.Errorf("%w: idempotency_key reused with different prompt_version", domain.ErrIdempotencyConflict)
 	}
+	if in.PricingVersion != "" && existing.PricingVersion != "" && existing.PricingVersion != in.PricingVersion {
+		return fmt.Errorf("%w: idempotency_key reused with different pricing_version", domain.ErrIdempotencyConflict)
+	}
+	if in.ParentRunID == "" && (len(bytes.TrimSpace(in.InputPayload)) > 0 || len(bytes.TrimSpace(existing.InputPayload)) > 0) {
+		canonNew, err1 := canonicalJSONObject(in.InputPayload)
+		canonOld, err2 := canonicalJSONObject(existing.InputPayload)
+		if err1 == nil && err2 == nil && !bytes.Equal(canonNew, canonOld) {
+			return fmt.Errorf("%w: idempotency_key reused with different input_payload", domain.ErrIdempotencyConflict)
+		}
+	}
 	if in.ParentRunID != "" && len(in.ForkOverrides) > 0 && len(existing.ForkOverrides) > 0 {
-		sanNew, err1 := domain.SanitizeJSONObject(in.ForkOverrides)
-		sanOld, err2 := domain.SanitizeJSONObject(existing.ForkOverrides)
-		if err1 == nil && err2 == nil && !bytes.Equal(sanNew, sanOld) {
+		canonNew, err1 := canonicalJSONObject(in.ForkOverrides)
+		canonOld, err2 := canonicalJSONObject(existing.ForkOverrides)
+		if err1 == nil && err2 == nil && !bytes.Equal(canonNew, canonOld) {
 			return fmt.Errorf("%w: idempotency_key reused with different fork_overrides", domain.ErrIdempotencyConflict)
 		}
 	}
 	return nil
 }
 
-// ResolveParentStepKey returns the logical or recorded idempotency key for stepName on parent,
-// handling pre-intent boundaries where tool_call_started has not yet been persisted.
-func ResolveParentStepKey(parent domain.Run, parentEvents []domain.Event, stepName string) string {
-	for _, ev := range parentEvents {
-		if ev.EventType == domain.EventToolCallStarted && ev.StepName == stepName && ev.IdempotencyKey != "" {
-			return ev.IdempotencyKey
+func canonicalJSONObject(raw json.RawMessage) ([]byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return []byte("{}"), nil
+	}
+	sanitized, err := domain.SanitizeJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	m, err := decodeObjectUseNumber(sanitized)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(m)
+}
+
+func resolveStepKeyFromEvents(runID string, events []domain.Event, stepName string) (string, bool, error) {
+	completedKeys := make(map[string]struct{})
+	var lastCompleted string
+	startedKeys := make(map[string]struct{})
+	var firstStarted string
+	for _, ev := range events {
+		if ev.StepName != stepName || ev.IdempotencyKey == "" {
+			continue
 		}
+		switch ev.EventType {
+		case domain.EventToolCallCompleted:
+			completedKeys[ev.IdempotencyKey] = struct{}{}
+			lastCompleted = ev.IdempotencyKey
+		case domain.EventToolCallStarted:
+			if _, seen := startedKeys[ev.IdempotencyKey]; !seen {
+				startedKeys[ev.IdempotencyKey] = struct{}{}
+				if firstStarted == "" {
+					firstStarted = ev.IdempotencyKey
+				}
+			}
+		}
+	}
+	if len(completedKeys) > 1 {
+		return "", false, fmt.Errorf("%w: conflicting completed keys for run %s step %s", domain.ErrAmbiguousToolKey, runID, stepName)
+	}
+	if len(completedKeys) == 1 {
+		return lastCompleted, true, nil
+	}
+	if len(startedKeys) > 1 {
+		return "", false, fmt.Errorf("%w: multiple unconfirmed started keys for run %s step %s", domain.ErrAmbiguousToolKey, runID, stepName)
+	}
+	if len(startedKeys) == 1 {
+		return firstStarted, true, nil
+	}
+	return "", false, nil
+}
+
+// ResolveParentStepKey returns the confirmed or unambiguous recorded idempotency key for stepName
+// on parent, preferring a confirmed tool_call_completed receipt over earlier unconfirmed intents.
+func ResolveParentStepKey(parent domain.Run, parentEvents []domain.Event, stepName string) (string, error) {
+	if key, found, err := resolveStepKeyFromEvents(parent.ID, parentEvents, stepName); err != nil {
+		return "", err
+	} else if found {
+		return key, nil
 	}
 	if parent.ForkSideEffectMode == domain.ForkSideEffectContinueSameOperation {
 		if key, ok := ExtractInheritedToolKeys(parent.ForkOverrides)[stepName]; ok && key != "" {
-			return key
+			return key, nil
 		}
 	}
-	return fmt.Sprintf("%s:%s", parent.ID, stepName)
+	return fmt.Sprintf("%s:%s", parent.ID, stepName), nil
 }
 
 // BuildForkMetadata merges a checkpoint's pre-step snapshot with sanitized fork overrides
@@ -110,11 +173,25 @@ func BuildForkMetadata(
 			}
 		}
 		if ckpt.StepName == "plan_step" || ckpt.StepName == "tool_step" {
-			inherited["tool_step"] = ResolveParentStepKey(parent, parentEvents, "tool_step")
+			stepKey, kErr := ResolveParentStepKey(parent, parentEvents, "tool_step")
+			if kErr != nil {
+				return nil, nil, kErr
+			}
+			inherited["tool_step"] = stepKey
+		}
+		postCkptCompleted := make(map[string]string)
+		for _, ev := range parentEvents {
+			if ev.Seq > ckpt.CoveredEventSeq && ev.EventType == domain.EventToolCallCompleted && ev.StepName != "" && ev.IdempotencyKey != "" {
+				postCkptCompleted[ev.StepName] = ev.IdempotencyKey
+			}
 		}
 		for _, ev := range parentEvents {
 			if ev.Seq > ckpt.CoveredEventSeq && ev.EventType == domain.EventToolCallStarted && ev.StepName != "" && ev.IdempotencyKey != "" {
-				inherited[ev.StepName] = ev.IdempotencyKey
+				if compKey, ok := postCkptCompleted[ev.StepName]; ok {
+					inherited[ev.StepName] = compKey
+				} else {
+					inherited[ev.StepName] = ev.IdempotencyKey
+				}
 			}
 		}
 		if len(inherited) > 0 {
@@ -210,21 +287,22 @@ func decodeObjectUseNumber(raw json.RawMessage) (map[string]any, error) {
 	return m, nil
 }
 
-// ResolveEffectiveToolKey resolves the operation key for stepName on run, always honoring
-// an already-persisted tool_call_started event on run itself first, then walking live lineage
-// so legacy 0005/0006 upgrades never mutate an in-flight operation or leak stale ancestor keys.
-func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, stepName string) string {
+// ResolveEffectiveToolKey resolves the unambiguous operation key for stepName on run,
+// prioritizing confirmed completions and refusing to swallow store errors or ambiguous intents.
+func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, stepName string) (string, error) {
 	if st != nil && run.ID != "" {
-		if ownEvs, err := st.ListEvents(ctx, run.ID); err == nil {
-			for _, ev := range ownEvs {
-				if ev.EventType == domain.EventToolCallStarted && ev.StepName == stepName && ev.IdempotencyKey != "" {
-					return ev.IdempotencyKey
-				}
-			}
+		ownEvs, err := st.ListEvents(ctx, run.ID)
+		if err != nil {
+			return "", fmt.Errorf("list own events for %s: %w", run.ID, err)
+		}
+		if key, found, kErr := resolveStepKeyFromEvents(run.ID, ownEvs, stepName); kErr != nil {
+			return "", kErr
+		} else if found {
+			return key, nil
 		}
 	}
 	if run.ForkSideEffectMode != domain.ForkSideEffectContinueSameOperation || run.ParentRunID == "" {
-		return fmt.Sprintf("%s:%s", run.ID, stepName)
+		return fmt.Sprintf("%s:%s", run.ID, stepName), nil
 	}
 	if st != nil {
 		cur := run
@@ -233,24 +311,27 @@ func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, s
 			visited[cur.ParentRunID] = true
 			parent, err := st.GetRun(ctx, cur.ParentRunID)
 			if err != nil {
-				break
+				return "", fmt.Errorf("load ancestor run %s: %w", cur.ParentRunID, err)
 			}
-			parentEvs, _ := st.ListEvents(ctx, parent.ID)
-			for _, ev := range parentEvs {
-				if ev.EventType == domain.EventToolCallStarted && ev.StepName == stepName && ev.IdempotencyKey != "" {
-					return ev.IdempotencyKey
-				}
+			parentEvs, err := st.ListEvents(ctx, parent.ID)
+			if err != nil {
+				return "", fmt.Errorf("list ancestor events %s: %w", parent.ID, err)
+			}
+			if key, found, kErr := resolveStepKeyFromEvents(parent.ID, parentEvs, stepName); kErr != nil {
+				return "", kErr
+			} else if found {
+				return key, nil
 			}
 			if parent.ParentRunID == "" || parent.ForkSideEffectMode == domain.ForkSideEffectNewOperation {
-				return fmt.Sprintf("%s:%s", parent.ID, stepName)
+				return fmt.Sprintf("%s:%s", parent.ID, stepName), nil
 			}
 			cur = parent
 		}
 	}
 	if key := ResolveToolIdempotencyKey(run, stepName); key != "" {
-		return key
+		return key, nil
 	}
-	return fmt.Sprintf("%s:%s", run.ID, stepName)
+	return fmt.Sprintf("%s:%s", run.ID, stepName), nil
 }
 
 // BuildForkPreview collects side-effect tool_call_started events occurring after ckpt.CoveredEventSeq,
@@ -290,12 +371,16 @@ func BuildForkPreview(parent domain.Run, ckpt domain.Checkpoint, events []domain
 	if len(preview.ReexecutedSideEffectSteps) == 0 &&
 		!toolCompletedBeforeCkpt &&
 		(ckpt.StepName == "plan_step" || ckpt.StepName == "tool_step") {
+		predKey, err := ResolveParentStepKey(parent, events, "tool_step")
+		if err != nil {
+			predKey = fmt.Sprintf("%s:tool_step", parent.ID)
+		}
 		preview.ReexecutedSideEffectSteps = append(preview.ReexecutedSideEffectSteps, SideEffectStepPreview{
 			Seq:            0,
 			StepName:       "tool_step",
 			ToolName:       "echo_tool",
 			Capability:     domain.ToolCapabilityIdempotent,
-			IdempotencyKey: ResolveParentStepKey(parent, events, "tool_step"),
+			IdempotencyKey: predKey,
 			Predicted:      true,
 		})
 	}
@@ -336,8 +421,115 @@ func ComputeAncestorPrefix(ctx context.Context, st RunStore, run domain.Run) (Sp
 	return total, nil
 }
 
-// ComputeRunDiffFromStore resolves full ancestor lineage (including cross-boundary siblings)
-// and computes aligned run diffs without swallowing ancestor lookup errors.
+type lineageHop struct {
+	Run      domain.Run
+	Spans    []domain.Span
+	Events   []domain.Event
+	ForkCkpt domain.Checkpoint
+}
+
+func buildLineageChain(ctx context.Context, st RunStore, leaf domain.Run, leafSpans []domain.Span) ([]lineageHop, error) {
+	const maxAncestorDepth = 4096
+	leafEvs, err := st.ListEvents(ctx, leaf.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load events on %s: %w", leaf.ID, err)
+	}
+	rev := []lineageHop{{Run: leaf, Spans: leafSpans, Events: leafEvs}}
+	visited := map[string]bool{leaf.ID: true}
+	cur := leaf
+	for cur.ParentRunID != "" && cur.ForkedFromCheckpointID != "" {
+		if len(visited) >= maxAncestorDepth {
+			return nil, fmt.Errorf("fork lineage depth exceeded %d hops", maxAncestorDepth)
+		}
+		if visited[cur.ParentRunID] {
+			return nil, fmt.Errorf("cycle detected in fork lineage at run %s", cur.ParentRunID)
+		}
+		visited[cur.ParentRunID] = true
+		parent, pErr := st.GetRun(ctx, cur.ParentRunID)
+		if pErr != nil {
+			return nil, fmt.Errorf("load ancestor run %s: %w", cur.ParentRunID, pErr)
+		}
+		ckpt, cErr := st.GetCheckpoint(ctx, parent.ID, cur.ForkedFromCheckpointID)
+		if cErr != nil {
+			return nil, fmt.Errorf("load ancestor checkpoint %s on %s: %w", cur.ForkedFromCheckpointID, parent.ID, cErr)
+		}
+		parentSpans, sErr := st.ListSpans(ctx, parent.ID)
+		if sErr != nil {
+			return nil, fmt.Errorf("load ancestor spans on %s: %w", parent.ID, sErr)
+		}
+		parentEvs, eErr := st.ListEvents(ctx, parent.ID)
+		if eErr != nil {
+			return nil, fmt.Errorf("load ancestor events on %s: %w", parent.ID, eErr)
+		}
+		rev[len(rev)-1].ForkCkpt = ckpt
+		rev = append(rev, lineageHop{Run: parent, Spans: parentSpans, Events: parentEvs})
+		cur = parent
+	}
+	chain := make([]lineageHop, len(rev))
+	for i := range rev {
+		chain[i] = rev[len(rev)-1-i]
+	}
+	return chain, nil
+}
+
+func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
+	for _, hop := range chain {
+		llmCompleted := 0
+		hasOwnToolStart := false
+		hasOwnToolComp := false
+		for _, ev := range hop.Events {
+			switch ev.EventType {
+			case domain.EventLLMCallCompleted:
+				llmCompleted++
+			case domain.EventToolCallStarted:
+				hasOwnToolStart = true
+			case domain.EventToolCallCompleted:
+				hasOwnToolComp = true
+			}
+		}
+		llmSpans := 0
+		toolSpans := 0
+		for _, sp := range hop.Spans {
+			switch sp.SpanKind {
+			case domain.SpanKindLLM:
+				llmSpans++
+			case domain.SpanKindTool:
+				toolSpans++
+			}
+		}
+		if llmCompleted > llmSpans {
+			return true
+		}
+		if hasOwnToolStart && hasOwnToolComp && toolSpans == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func sumHopChainPrefix(chain []lineageHop, endExclusive int) SpanTotals {
+	var total SpanTotals
+	for i := 0; i < endExclusive; i++ {
+		pref, _ := SplitSpansAtCheckpoint(chain[i].Spans, chain[i+1].ForkCkpt)
+		total = AddSpanTotals(total, pref)
+	}
+	finalizePricingStatus(&total)
+	return total
+}
+
+func sumBranchRemainder(chain []lineageHop, startIdx int) SpanTotals {
+	var total SpanTotals
+	for i := startIdx; i < len(chain)-1; i++ {
+		pref, _ := SplitSpansAtCheckpoint(chain[i].Spans, chain[i+1].ForkCkpt)
+		total = AddSpanTotals(total, pref)
+	}
+	total = AddSpanTotals(total, sumWorkSpans(chain[len(chain)-1].Spans))
+	finalizePricingStatus(&total)
+	return total
+}
+
+// ComputeRunDiffFromStore resolves full multi-hop ancestor lineage (direct multi-gen, reverse,
+// same-parent cross-boundary siblings, and cross-parent LCA cousins) and surfaces missing spans.
 func ComputeRunDiffFromStore(ctx context.Context, st RunStore, baseRunID, compareRunID string) (RunDiffResult, error) {
 	base, err := st.GetRun(ctx, baseRunID)
 	if err != nil {
@@ -356,47 +548,105 @@ func ComputeRunDiffFromStore(ctx context.Context, st RunStore, baseRunID, compar
 		return RunDiffResult{}, err
 	}
 
-	if compare.ForkedFromCheckpointID != "" && compare.ParentRunID == base.ID {
-		ck, err := st.GetCheckpoint(ctx, base.ID, compare.ForkedFromCheckpointID)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		baseAnc, err := ComputeAncestorPrefix(ctx, st, base)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		return ComputeRunDiffWithPrefixes(base, baseSpans, compare, compareSpans, &ck, nil, baseAnc, SpanTotals{}), nil
+	baseChain, err := buildLineageChain(ctx, st, base, baseSpans)
+	if err != nil {
+		return RunDiffResult{}, err
+	}
+	cmpChain, err := buildLineageChain(ctx, st, compare, compareSpans)
+	if err != nil {
+		return RunDiffResult{}, err
 	}
 
-	if base.ParentRunID != "" && base.ParentRunID == compare.ParentRunID &&
-		base.ForkedFromCheckpointID != "" && compare.ForkedFromCheckpointID != "" {
-		parentRun, err := st.GetRun(ctx, base.ParentRunID)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		parentAnc, err := ComputeAncestorPrefix(ctx, st, parentRun)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		parentSpans, err := st.ListSpans(ctx, parentRun.ID)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		ckBase, err := st.GetCheckpoint(ctx, parentRun.ID, base.ForkedFromCheckpointID)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		if base.ForkedFromCheckpointID == compare.ForkedFromCheckpointID {
-			return ComputeRunDiffWithPrefixes(base, baseSpans, compare, compareSpans, &ckBase, parentSpans, SpanTotals{}, parentAnc), nil
-		}
-		ckCmp, err := st.GetCheckpoint(ctx, parentRun.ID, compare.ForkedFromCheckpointID)
-		if err != nil {
-			return RunDiffResult{}, err
-		}
-		return ComputeCrossBoundarySiblingDiff(base, baseSpans, ckBase, compare, compareSpans, ckCmp, parentSpans, parentAnc), nil
+	commonLen := 0
+	for commonLen < len(baseChain) && commonLen < len(cmpChain) && baseChain[commonLen].Run.ID == cmpChain[commonLen].Run.ID {
+		commonLen++
 	}
 
-	return ComputeRunDiffWithPrefixes(base, baseSpans, compare, compareSpans, nil, nil, SpanTotals{}, SpanTotals{}), nil
+	var res RunDiffResult
+	makeMeta := func(r domain.Run) RunVersionMetadata {
+		return RunVersionMetadata{
+			RunID: r.ID, Status: string(r.Status), ModelID: r.ModelID,
+			PromptVersion: r.PromptVersion, PricingVersion: r.PricingVersion, ForkedFromCheckpointID: r.ForkedFromCheckpointID,
+		}
+	}
+
+	switch {
+	case commonLen > 0 && commonLen == len(baseChain) && commonLen < len(cmpChain):
+		// base is an ancestor of compare (1+ generations: root->child, root->grandchild, ...).
+		sharedCkpt := cmpChain[commonLen].ForkCkpt
+		ancPrefix := sumHopChainPrefix(baseChain, len(baseChain)-1)
+		localPrefix, basePost := SplitSpansAtCheckpoint(baseSpans, sharedCkpt)
+		sharedPrefix := AddSpanTotals(ancPrefix, localPrefix)
+		cmpPost := sumBranchRemainder(cmpChain, commonLen)
+		effTotal := AddSpanTotals(sharedPrefix, cmpPost)
+		res = RunDiffResult{
+			Mode: "fork_aligned", SharedCkptID: sharedCkpt.ID,
+			Base: makeMeta(base), Compare: makeMeta(compare),
+			AncestorPrefix: ancPrefix, BasePrefix: sharedPrefix,
+			BasePostFork: basePost, ComparePostFork: cmpPost, EffectiveTotal: effTotal,
+		}
+	case commonLen > 0 && commonLen == len(cmpChain) && commonLen < len(baseChain):
+		// compare is an ancestor of base (child->root, grandchild->root, ...).
+		sharedCkpt := baseChain[commonLen].ForkCkpt
+		ancPrefix := sumHopChainPrefix(cmpChain, len(cmpChain)-1)
+		localPrefix, cmpPost := SplitSpansAtCheckpoint(compareSpans, sharedCkpt)
+		sharedPrefix := AddSpanTotals(ancPrefix, localPrefix)
+		basePost := sumBranchRemainder(baseChain, commonLen)
+		effTotal := AddSpanTotals(sharedPrefix, cmpPost)
+		res = RunDiffResult{
+			Mode: "fork_aligned", SharedCkptID: sharedCkpt.ID,
+			Base: makeMeta(base), Compare: makeMeta(compare),
+			AncestorPrefix: ancPrefix, BasePrefix: sharedPrefix,
+			BasePostFork: basePost, ComparePostFork: cmpPost, EffectiveTotal: effTotal,
+		}
+	case commonLen > 0 && commonLen < len(baseChain) && commonLen < len(cmpChain):
+		// Lowest common ancestor LCA at commonLen-1 (siblings, cross-boundary siblings, and cross-parent cousins).
+		lca := baseChain[commonLen-1]
+		ckBase := baseChain[commonLen].ForkCkpt
+		ckCmp := cmpChain[commonLen].ForkCkpt
+		lcaAnc := sumHopChainPrefix(baseChain, commonLen-1)
+		baseLcaPref, _ := SplitSpansAtCheckpoint(lca.Spans, ckBase)
+		cmpLcaPref, _ := SplitSpansAtCheckpoint(lca.Spans, ckCmp)
+		sharedCkpt := ckBase
+		sharedLocal := baseLcaPref
+		if ckCmp.CoveredEventSeq < ckBase.CoveredEventSeq || pipelineStepRank(ckCmp.StepName) < pipelineStepRank(ckBase.StepName) {
+			sharedCkpt = ckCmp
+			sharedLocal = cmpLcaPref
+		}
+		sharedPrefix := AddSpanTotals(lcaAnc, sharedLocal)
+		basePost := AddSpanTotals(subtractSpanTotals(baseLcaPref, sharedLocal), sumBranchRemainder(baseChain, commonLen))
+		cmpPost := AddSpanTotals(subtractSpanTotals(cmpLcaPref, sharedLocal), sumBranchRemainder(cmpChain, commonLen))
+		effTotal := AddSpanTotals(sharedPrefix, cmpPost)
+		res = RunDiffResult{
+			Mode: "fork_aligned", SharedCkptID: sharedCkpt.ID,
+			Base: makeMeta(base), Compare: makeMeta(compare),
+			AncestorPrefix: lcaAnc, BasePrefix: sharedPrefix,
+			BasePostFork: basePost, ComparePostFork: cmpPost, EffectiveTotal: effTotal,
+		}
+	default:
+		// Paired full runs (or identical run); fold each side's ancestor prefix so forked runs stay comparable.
+		baseFull := sumBranchRemainder(baseChain, 0)
+		cmpFull := sumBranchRemainder(cmpChain, 0)
+		res = RunDiffResult{
+			Mode: "full_run_paired",
+			Base: makeMeta(base), Compare: makeMeta(compare),
+			BasePostFork: baseFull, ComparePostFork: cmpFull, EffectiveTotal: cmpFull,
+		}
+	}
+
+	res.DeltaPostFork = SpanTotals{
+		DurationMs:          res.ComparePostFork.DurationMs - res.BasePostFork.DurationMs,
+		InputTokens:         res.ComparePostFork.InputTokens - res.BasePostFork.InputTokens,
+		OutputTokens:        res.ComparePostFork.OutputTokens - res.BasePostFork.OutputTokens,
+		CostMicros:          res.ComparePostFork.CostMicros - res.BasePostFork.CostMicros,
+		SpanCount:           res.ComparePostFork.SpanCount - res.BasePostFork.SpanCount,
+		UnknownPricingSpans: res.ComparePostFork.UnknownPricingSpans - res.BasePostFork.UnknownPricingSpans,
+	}
+	res.PricingStatus = combinePricingStatus(res.BasePostFork, res.EffectiveTotal)
+	if hasMissingSpanForCompletedSteps(baseChain) || hasMissingSpanForCompletedSteps(cmpChain) {
+		res.PricingStatus = "incomplete_spans"
+	}
+	return res, nil
 }
 
 // ComputeCrossBoundarySiblingDiff aligns two sibling branches forked from the same parent
@@ -679,6 +929,46 @@ func combinePricingStatus(a, b SpanTotals) string {
 		return "partial_unknown_pricing"
 	}
 	return "complete"
+}
+
+// AncestorChainNode summarizes one ancestor hop above an exported run for multi-generation
+// offline lineage alignment in Python eval.
+type AncestorChainNode struct {
+	RunID                  string     `json:"run_id"`
+	ParentRunID            string     `json:"parent_run_id,omitempty"`
+	ForkedFromCheckpointID string     `json:"forked_from_checkpoint_id,omitempty"`
+	ForkSideEffectMode     string     `json:"fork_side_effect_mode,omitempty"`
+	ChildCheckpointID      string     `json:"child_checkpoint_id"`
+	ChildCheckpointStep    string     `json:"child_checkpoint_step,omitempty"`
+	PrefixUpToChild        SpanTotals `json:"prefix_up_to_child"`
+}
+
+// ComputeExportLineageChain builds root->parent hops above run for eval export alignment.
+func ComputeExportLineageChain(ctx context.Context, st RunStore, run domain.Run, spans []domain.Span) ([]AncestorChainNode, bool, error) {
+	chain, err := buildLineageChain(ctx, st, run, spans)
+	if err != nil {
+		return nil, false, err
+	}
+	incomplete := hasMissingSpanForCompletedSteps(chain)
+	if len(chain) <= 1 {
+		return nil, incomplete, nil
+	}
+	nodes := make([]AncestorChainNode, 0, len(chain)-1)
+	for i := 0; i < len(chain)-1; i++ {
+		hop := chain[i]
+		childCkpt := chain[i+1].ForkCkpt
+		pref, _ := SplitSpansAtCheckpoint(hop.Spans, childCkpt)
+		nodes = append(nodes, AncestorChainNode{
+			RunID:                  hop.Run.ID,
+			ParentRunID:            hop.Run.ParentRunID,
+			ForkedFromCheckpointID: hop.Run.ForkedFromCheckpointID,
+			ForkSideEffectMode:     string(hop.Run.ForkSideEffectMode),
+			ChildCheckpointID:      childCkpt.ID,
+			ChildCheckpointStep:    childCkpt.StepName,
+			PrefixUpToChild:        pref,
+		})
+	}
+	return nodes, incomplete, nil
 }
 
 // ComputeExportCheckpointPrefixes computes ancestor_prefix and per-checkpoint local prefix

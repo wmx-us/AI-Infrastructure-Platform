@@ -178,6 +178,7 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 		if err := ctx.Err(); err != nil {
 			return ChatResponse{}, err
 		}
+		attemptStart := time.Now().UTC()
 
 		statusCode, retryAfter, respBody, callErr := c.doHTTP(ctx, httpClient, req.TraceID, bodyBytes)
 		if callErr == nil && statusCode >= 200 && statusCode < 300 {
@@ -236,6 +237,9 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 								"prompt_version": req.PromptVersion,
 								"input_tokens":   promptTok,
 								"output_tokens":  compTok,
+								"cost_micros":    costMicros,
+								"cost_status":    costStatus,
+								"latency_ms":     time.Since(attemptStart).Milliseconds(),
 								"content":        content,
 							}),
 						},
