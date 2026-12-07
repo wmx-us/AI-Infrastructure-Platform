@@ -106,29 +106,38 @@ export function parseJsonLossless<T>(rawJson: string): T {
       }
     }
     if (isFloat) {
-      const exactSci = tryParseExactBigIntFromSci(token);
-      if (exactSci !== null) {
-        return exactSci;
+      const exactBig = tryParseExactBigIntFromFloat(token);
+      if (exactBig !== null) {
+        return exactBig;
       }
     }
     return Number(token);
   }
 
-  function tryParseExactBigIntFromSci(token: string): bigint | null {
+  function tryParseExactBigIntFromFloat(token: string): bigint | null {
     const eIdx = token.search(/[eE]/);
-    if (eIdx < 0) return null;
-    const mantissa = token.slice(0, eIdx);
-    const exp = Number.parseInt(token.slice(eIdx + 1), 10);
-    if (!Number.isSafeInteger(exp) || exp < 0 || exp > 40) return null;
+    const mantissa = eIdx >= 0 ? token.slice(0, eIdx) : token;
+    const exp = eIdx >= 0 ? Number.parseInt(token.slice(eIdx + 1), 10) : 0;
+    if (!Number.isSafeInteger(exp) || exp < -100 || exp > 100) return null;
     const sign = mantissa.startsWith('-') ? '-' : '';
     const unsigned = sign ? mantissa.slice(1) : mantissa;
     const dotIdx = unsigned.indexOf('.');
     const intPart = dotIdx >= 0 ? unsigned.slice(0, dotIdx) : unsigned;
     const fracPart = dotIdx >= 0 ? unsigned.slice(dotIdx + 1) : '';
+    const rawDigits = intPart + fracPart;
     const shift = exp - fracPart.length;
-    if (shift < 0) return null;
-    const digits = intPart + fracPart + '0'.repeat(shift);
-    const big = BigInt((sign || '') + digits);
+
+    let intDigits: string;
+    if (shift >= 0) {
+      intDigits = rawDigits + '0'.repeat(shift);
+    } else {
+      const cut = rawDigits.length + shift;
+      if (cut <= 0) return null;
+      const dropped = rawDigits.slice(cut);
+      if (!/^0+$/.test(dropped)) return null;
+      intDigits = rawDigits.slice(0, cut);
+    }
+    const big = BigInt((sign || '') + intDigits);
     if (big > MAX_SAFE || big < MIN_SAFE) {
       return big;
     }

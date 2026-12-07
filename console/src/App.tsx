@@ -236,6 +236,7 @@ export default function App() {
             Tenant:{' '}
             <input
               value={auth.tenantId}
+              disabled={Boolean(decodeBearerClaims(auth.bearerToken ?? '')?.tenant_id)}
               onChange={(e) => setAuth((a) => ({ ...a, tenantId: e.target.value }))}
               style={{ width: 120 }}
             />
@@ -244,6 +245,7 @@ export default function App() {
             Role:{' '}
             <select
               value={auth.role}
+              disabled={Boolean(decodeBearerClaims(auth.bearerToken ?? '')?.role)}
               onChange={(e) => setAuth((a) => ({ ...a, role: e.target.value as Role }))}
             >
               <option value="viewer">viewer</option>
@@ -499,7 +501,13 @@ export default function App() {
                   <div className="controls" style={{ marginBottom: 12 }}>
                     <span className="muted">Base: {detail.run.ID.slice(0, 8)}</span>
                     <span>vs</span>
-                    <select value={compareRunId} onChange={(e) => setCompareRunId(e.target.value)}>
+                    <select
+                      value={compareRunId}
+                      onChange={(e) => {
+                        setCompareRunId(e.target.value);
+                        setDiffResult(null);
+                      }}
+                    >
                       <option value="">-- Select Compare Run --</option>
                       {runs
                         .filter((r) => r.ID !== detail.run.ID)

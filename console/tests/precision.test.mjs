@@ -39,11 +39,14 @@ test('parseJsonLossless decodes unsafe 64-bit integer literals as BigInt and str
   assert.ok(copied.includes('"id":9007199254740993,'), copied);
   assert.ok(!copied.includes('"9007199254740993",'), copied);
 
-  // Scientific notation representing an exact >53-bit integer stays exact across decode & serialize!
-  const sciParsed = parseJsonLossless('{"sci":9.007199254740993e15}');
+  // Scientific notation (both positive & negative exponents) and .0 decimal literals stay exact!
+  const sciParsed = parseJsonLossless('{"sci":9.007199254740993e15,"neg_exp":90071992547409930e-1,"dot_zero":9007199254740993.0}');
   assert.equal(sciParsed.sci, 9007199254740993n);
-  const sciWire = serializeWithRawJsonField({ task_type: 'demo_echo' }, 'input_payload', '{"order_id":9.007199254740993e15}');
+  assert.equal(sciParsed.neg_exp, 9007199254740993n);
+  assert.equal(sciParsed.dot_zero, 9007199254740993n);
+  const sciWire = serializeWithRawJsonField({ task_type: 'demo_echo' }, 'input_payload', '{"order_id":90071992547409930e-1,"alt":9007199254740993.0}');
   assert.ok(sciWire.includes('"order_id":9007199254740993'), sciWire);
+  assert.ok(sciWire.includes('"alt":9007199254740993'), sciWire);
 });
 
 test('api client createDemoRun, forkRun, listRuns and getRunDetail preserve BigInt IDs, trace_id and Bearer token', async () => {
