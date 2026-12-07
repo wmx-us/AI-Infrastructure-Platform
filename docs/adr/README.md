@@ -17,3 +17,4 @@
 | [ADR-0011](0011-phase-1-to-3-functional-review-remediation.md) | Phase 1–3 功能复审闭环修复 — 跨代操作键、确定性故障终态、真实工单与审批闭环、三端对比一致性 | Accepted | Phase 1–3 复审闭环 |
 | [ADR-0012](0012-recheck-fixes-in-flight-keys-provenance-concurrency-and-parity.md) | Phase 1–3 二次功能复审闭环 — 在途操作键固化、工单回执溯源、并发 Fork 冲突隔离与三端一致性加固 | Accepted | Phase 1–3 二次复审闭环 |
 | [ADR-0013](0013-recheck3-provenance-lineage-billing-parity.md) | Phase 1–3 第三轮功能复审闭环 — 工单防覆写、歧义选键与多跳对齐、Span 缺失自愈、精度与裁判严格化 | Accepted | Phase 1–3 第三轮复审闭环 |
+| [ADR-0014](0014-phase-1-to-3-acceptance-and-github-ci.md) | Phase 1–3 工程验收基线与 GitHub Actions CI 流水线 | Accepted | Phase 1–3 验收与 CI 治理 |
