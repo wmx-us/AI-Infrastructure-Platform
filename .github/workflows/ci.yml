@@ -25,7 +25,7 @@ jobs:
       - name: Check whitespace and conflict markers
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --check "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+            git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
           elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
             git diff --check "${{ github.event.before }}..${{ github.sha }}"
           elif git rev-parse HEAD~1 >/dev/null 2>&1; then
@@ -40,7 +40,7 @@ jobs:
           elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
             COMMITS=$(git rev-list "${{ github.event.before }}..${{ github.sha }}")
           else
-            COMMITS=$(git rev-list -n 1 "${{ github.sha }}")
+            COMMITS=$(git rev-list "${{ github.sha }}")
           fi
           tmp_msg=$(mktemp)
           trap 'rm -f "$tmp_msg"' EXIT
@@ -160,6 +160,8 @@ jobs:
 
           diff = call(f"/v1/runs/{r1['ID']}/diff?compare_to={r2['ID']}")
           assert diff["mode"] == "fork_aligned" and diff["delta_post_fork"]["cost_micros"] == 0, diff
+          assert diff["effective_total"]["cost_micros"] == 570, diff
+          assert diff["effective_total"]["input_tokens"] + diff["effective_total"]["output_tokens"] == 700, diff
           exp1 = call(f"/v1/runs/{r1['ID']}/eval-export", role="eval_exporter")
           exp2 = call(f"/v1/runs/{r2['ID']}/eval-export", role="eval_exporter")
 
@@ -178,6 +180,10 @@ jobs:
               assert rep["base_accuracy"] == 1.0 and rep["compare_accuracy"] == 1.0, rep
               assert rep["summary_payload"]["pricing_status"] == "complete", rep
               assert rep["summary_payload"]["delta_total_cost_micros"] == 0, rep
+              assert rep["summary_payload"]["effective_total_cost_micros"] == 570, rep
+              assert rep["summary_payload"]["effective_total_tokens"] == 700, rep
+              assert rep["summary_payload"]["base"]["total_cost_micros"] == 570, rep
+              assert rep["summary_payload"]["compare"]["total_cost_micros"] == 570, rep
               assert rep["summary_payload"]["effective_total_cost_micros"] == diff["effective_total"]["cost_micros"], (rep, diff)
           print("Cross-stack CI smoke passed!")
           PY
