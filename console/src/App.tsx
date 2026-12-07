@@ -21,6 +21,19 @@ function makeIdempotencyKey(): string {
   return `fork-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+function decodeBearerClaims(token: string): { tenant_id?: string; role?: Role } | null {
+  try {
+    const parts = token.trim().split('.');
+    if (parts.length !== 2) return null;
+    const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const parsed = JSON.parse(atob(pad)) as { tenant_id?: string; role?: Role };
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthContext>({
     tenantId: 'default-tenant',
@@ -87,6 +100,7 @@ export default function App() {
   }, [auth.tenantId, auth.role, auth.bearerToken]);
 
   useEffect(() => {
+    setDiffResult(null);
     if (!selectedId) {
       setDetail(null);
       return;
@@ -192,7 +206,9 @@ export default function App() {
       });
       setForkTargetCkpt(null);
       setForkPreview(null);
-      await refreshRuns(parentId, forked.ID);
+      setDiffResult(null);
+      setTraceFilter('');
+      await refreshRuns(parentId, forked.ID, '');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -242,7 +258,16 @@ export default function App() {
               type="password"
               placeholder="optional HMAC token"
               value={auth.bearerToken ?? ''}
-              onChange={(e) => setAuth((a) => ({ ...a, bearerToken: e.target.value }))}
+              onChange={(e) => {
+                const tok = e.target.value;
+                const claims = decodeBearerClaims(tok);
+                setAuth((a) => ({
+                  ...a,
+                  bearerToken: tok,
+                  ...(claims?.tenant_id ? { tenantId: claims.tenant_id } : {}),
+                  ...(claims?.role ? { role: claims.role } : {}),
+                }));
+              }}
               style={{ width: 130 }}
             />
           </label>
@@ -498,6 +523,11 @@ export default function App() {
                             Shared Checkpoint: {diffResult.shared_checkpoint_id.slice(0, 8)}
                           </span>
                         )}
+                        {diffResult.pricing_status && diffResult.pricing_status !== 'complete' && (
+                          <div className="warning-box" style={{ marginTop: 8 }}>
+                            ⚠ 定价不完整（<span className="mono">{diffResult.pricing_status}</span>）：部分 Span 缺失模型费率或用量，下方费用差额仅供结构对比参考。
+                          </div>
+                        )}
                       </div>
                       <table>
                         <thead>
@@ -604,6 +634,9 @@ export default function App() {
                               Δ {rep.SummaryPayload?.delta_total_cost_micros ?? 0}
                               <div className="muted">
                                 eff: {rep.SummaryPayload?.effective_total_cost_micros ?? 0}
+                                {rep.SummaryPayload?.pricing_status && rep.SummaryPayload.pricing_status !== 'complete'
+                                  ? ` (${rep.SummaryPayload.pricing_status})`
+                                  : ''}
                               </div>
                             </td>
                           </tr>

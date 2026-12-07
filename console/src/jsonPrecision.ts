@@ -105,7 +105,34 @@ export function parseJsonLossless<T>(rawJson: string): T {
         return big;
       }
     }
+    if (isFloat) {
+      const exactSci = tryParseExactBigIntFromSci(token);
+      if (exactSci !== null) {
+        return exactSci;
+      }
+    }
     return Number(token);
+  }
+
+  function tryParseExactBigIntFromSci(token: string): bigint | null {
+    const eIdx = token.search(/[eE]/);
+    if (eIdx < 0) return null;
+    const mantissa = token.slice(0, eIdx);
+    const exp = Number.parseInt(token.slice(eIdx + 1), 10);
+    if (!Number.isSafeInteger(exp) || exp < 0 || exp > 40) return null;
+    const sign = mantissa.startsWith('-') ? '-' : '';
+    const unsigned = sign ? mantissa.slice(1) : mantissa;
+    const dotIdx = unsigned.indexOf('.');
+    const intPart = dotIdx >= 0 ? unsigned.slice(0, dotIdx) : unsigned;
+    const fracPart = dotIdx >= 0 ? unsigned.slice(dotIdx + 1) : '';
+    const shift = exp - fracPart.length;
+    if (shift < 0) return null;
+    const digits = intPart + fracPart + '0'.repeat(shift);
+    const big = BigInt((sign || '') + digits);
+    if (big > MAX_SAFE || big < MIN_SAFE) {
+      return big;
+    }
+    return null;
   }
 
   function parseArray(): unknown[] {
@@ -211,7 +238,7 @@ export function validateJsonObjectLiteral(rawText: string): string {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('JSON input must decode to an object');
   }
-  return trimmed;
+  return stringifyJsonLossless(parsed);
 }
 
 /**

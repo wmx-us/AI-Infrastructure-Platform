@@ -115,6 +115,8 @@ export interface SpanTotals {
   output_tokens: number;
   cost_micros: number;
   span_count: number;
+  unknown_pricing_spans?: number;
+  pricing_status?: string;
 }
 
 export interface RunVersionMetadata {
@@ -129,6 +131,7 @@ export interface RunVersionMetadata {
 export interface RunDiffResult {
   mode: 'fork_aligned' | 'full_run_paired';
   shared_checkpoint_id?: string;
+  pricing_status?: string;
   base: RunVersionMetadata;
   compare: RunVersionMetadata;
   base_prefix: SpanTotals;
@@ -159,6 +162,7 @@ export interface EvalReportRecord {
     delta_total_tokens?: number;
     delta_total_cost_micros?: number;
     effective_total_cost_micros?: number;
+    pricing_status?: string;
   };
   CreatedAt: string;
 }

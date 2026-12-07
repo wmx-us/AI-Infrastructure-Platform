@@ -16,8 +16,8 @@ test('validateJsonObjectLiteral and serializeWithRawJsonField preserve 64-bit in
     'input_payload',
     '{"order_id": 9007199254740993, "neg_id": -9007199254740993, "safe": 42}'
   );
-  assert.match(raw, /"order_id": 9007199254740993/);
-  assert.match(raw, /"neg_id": -9007199254740993/);
+  assert.match(raw, /"order_id":\s*9007199254740993/);
+  assert.match(raw, /"neg_id":\s*-9007199254740993/);
   assert.doesNotMatch(raw, /9007199254740992/);
 
   assert.throws(() => validateJsonObjectLiteral('[1,2,3]'));
@@ -38,6 +38,12 @@ test('parseJsonLossless decodes unsafe 64-bit integer literals as BigInt and str
   const copied = stringifyJsonLossless({ ...parsed, note: 'edited-adjacent' });
   assert.ok(copied.includes('"id":9007199254740993,'), copied);
   assert.ok(!copied.includes('"9007199254740993",'), copied);
+
+  // Scientific notation representing an exact >53-bit integer stays exact across decode & serialize!
+  const sciParsed = parseJsonLossless('{"sci":9.007199254740993e15}');
+  assert.equal(sciParsed.sci, 9007199254740993n);
+  const sciWire = serializeWithRawJsonField({ task_type: 'demo_echo' }, 'input_payload', '{"order_id":9.007199254740993e15}');
+  assert.ok(sciWire.includes('"order_id":9007199254740993'), sciWire);
 });
 
 test('api client createDemoRun, forkRun, listRuns and getRunDetail preserve BigInt IDs, trace_id and Bearer token', async () => {
