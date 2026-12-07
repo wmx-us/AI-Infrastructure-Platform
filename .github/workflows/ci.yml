@@ -25,7 +25,9 @@ jobs:
       - name: Check whitespace and conflict markers
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --check "${{ github.event.pull_request.base.sha }}..${{ github.sha }}"
+            git diff --check "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            git diff --check "${{ github.event.before }}..${{ github.sha }}"
           elif git rev-parse HEAD~1 >/dev/null 2>&1; then
             git diff --check HEAD~1..HEAD
           fi
@@ -34,7 +36,9 @@ jobs:
         run: |
           chmod +x .githooks/commit-msg
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            COMMITS=$(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.sha }}")
+            COMMITS=$(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            COMMITS=$(git rev-list "${{ github.event.before }}..${{ github.sha }}")
           else
             COMMITS=$(git rev-list -n 1 "${{ github.sha }}")
           fi
@@ -170,8 +174,11 @@ jobs:
               env = dict(os.environ, PYTHONPATH="eval/src")
               out = subprocess.check_output(["python3", "-m", "ai_infra_eval.cli", "--dataset", ds_p, "--base-samples", b_p, "--compare-samples", c_p, "--mode", "fork_aligned"], env=env, text=True)
               rep = loads_lossless(out)
-              assert rep["summary_payload"]["delta_total_cost_micros"] == 0
-              assert rep["summary_payload"]["effective_total_cost_micros"] == diff["effective_total"]["cost_micros"]
+              assert rep["case_count"] == 1, rep
+              assert rep["base_accuracy"] == 1.0 and rep["compare_accuracy"] == 1.0, rep
+              assert rep["summary_payload"]["pricing_status"] == "complete", rep
+              assert rep["summary_payload"]["delta_total_cost_micros"] == 0, rep
+              assert rep["summary_payload"]["effective_total_cost_micros"] == diff["effective_total"]["cost_micros"], (rep, diff)
           print("Cross-stack CI smoke passed!")
           PY
 
