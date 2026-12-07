@@ -20,3 +20,4 @@
 | [ADR-0014](0014-phase-1-to-3-acceptance-and-github-ci.md) | Phase 1–3 工程验收基线与 GitHub Actions CI 流水线 | Accepted | Phase 1–3 验收与 CI 治理 |
 | [ADR-0015](0015-recheck4-span-matching-demo-idempotency-lineage-and-ci.md) | Phase 1–3 验收复审修复 — `ok` Span 配对、Demo 幂等、全链歧义建档、前端防逆序与 CI 修正 | Accepted | Phase 1–3 验收复审闭环 |
 | [ADR-0016](0016-work-unit-span-idempotency-lineage-eval-and-ui-races.md) | 接管计费工作单元幂等与闭环修复（复审 `main@a61cd41`） | Accepted | Phase 1–3 签收复审闭环 |
+| [ADR-0017](0017-phase4-oss-assembly-mcp-otlp-and-acl-rag.md) | Phase 4 — 开源组件拼装、生产级 MCP 工具适配器、OTLP 外发与文档级 ReBAC 检索 | Accepted | Phase 4 / 开源拼装与生产接入 |
