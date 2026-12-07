@@ -79,6 +79,7 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
     started_keys: set[str] = set()
     completed_ticket_receipts: list[str] = []
     retrying_payloads: list[dict[str, Any]] = []
+    tool_failed_payloads: list[dict[str, Any]] = []
     event_types: set[str] = set()
     has_approval_req = False
     approval_decisions: list[tuple[int, str]] = []
@@ -107,6 +108,9 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         elif ev_type == "llm_call_retrying":
             if isinstance(payload, dict):
                 retrying_payloads.append(payload)
+        elif ev_type == "tool_call_failed":
+            if isinstance(payload, dict):
+                tool_failed_payloads.append(payload)
         elif ev_type == "run_completed":
             run_completed_indices.append(idx)
         elif ev_type == "approval_requested":
@@ -150,21 +154,30 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
             and int((sp.get("Attributes") or sp.get("attributes") or {}).get("attempts", 1)) > 1
         ]
         if needs_429:
-            has_429 = any(
-                int(p.get("status_code") or 0) == 429 or "429" in str(p.get("reason", ""))
-                for p in retrying_payloads
-            ) or any(int(a.get("status_code") or 0) == 429 for a in span_retry_attrs)
-            if not has_429:
+            min_delay_ms = int(case.input_data["retry_after_s"]) * 1000 if "retry_after_s" in case.input_data else 0
+
+            def _is_429(p: dict[str, Any]) -> bool:
+                sc = p.get("status_code")
+                if sc is not None and int(sc or 0) != 0:
+                    return int(sc) == 429
+                return "http 429" in str(p.get("reason", "")).lower()
+
+            matching_429 = [p for p in retrying_payloads if _is_429(p)]
+            has_span_429 = any(int(a.get("status_code") or 0) == 429 for a in span_retry_attrs)
+            if not matching_429 and not has_span_429:
                 failures.append("rate_limit_recovery case missing HTTP 429 retry evidence")
-            if "retry_after_s" in case.input_data and retrying_payloads:
-                min_delay_ms = int(case.input_data["retry_after_s"]) * 1000
-                if not any(int(p.get("delay_ms") or 0) >= min_delay_ms for p in retrying_payloads):
-                    failures.append(f"rate_limit_recovery case did not honor retry_after_s>={min_delay_ms}ms")
+            elif min_delay_ms > 0:
+                if not any(int(p.get("delay_ms") or 0) >= min_delay_ms for p in matching_429):
+                    failures.append(f"rate_limit_recovery case did not honor retry_after_s>={min_delay_ms}ms on 429 retry")
         elif needs_5xx:
-            has_5xx = any(
-                int(p.get("status_code") or 0) >= 500 or any(tok in str(p.get("reason", "")) for tok in ("500", "502", "503", "504", "5xx"))
-                for p in retrying_payloads
-            ) or any(int(a.get("status_code") or 0) >= 500 for a in span_retry_attrs)
+            def _is_5xx(p: dict[str, Any]) -> bool:
+                sc = p.get("status_code")
+                if sc is not None and int(sc or 0) != 0:
+                    return 500 <= int(sc) < 600
+                r = str(p.get("reason", "")).lower()
+                return any(tok in r for tok in ("http 500", "http 502", "http 503", "http 504", "5xx"))
+
+            has_5xx = any(_is_5xx(p) for p in retrying_payloads) or any(500 <= int(a.get("status_code") or 0) < 600 for a in span_retry_attrs)
             if not has_5xx:
                 failures.append("rate_limit_recovery case missing 5xx retry evidence")
 
@@ -180,6 +193,16 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         elif case.expected_status == "failed":
             if "tool_call_started" not in event_types or "tool_call_failed" not in event_types:
                 failures.append("failed reconciliation case missing tool_call_started/tool_call_failed event")
+            elif "timeout" in tool_kind or "cancel" in tool_kind:
+                def _is_timeout_cancel(p: dict[str, Any]) -> bool:
+                    ec = str(p.get("error_code", "")).lower()
+                    if ec in ("timeout", "deadline_exceeded", "cancelled", "canceled"):
+                        return True
+                    msg = f"{p.get('error', '')} {p.get('reason', '')}".lower()
+                    return any(tok in msg for tok in ("timeout", "timed out", "timed_out", "deadline exceeded", "deadline_exceeded", "cancel"))
+
+                if not any(_is_timeout_cancel(p) for p in tool_failed_payloads):
+                    failures.append("failed timeout reconciliation case missing timeout/cancellation error reason")
 
     if case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
         if not sample.parent_run_id or not sample.forked_from_checkpoint_id:
@@ -190,6 +213,9 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
             for ev in sample.events
             if ev.get("EventType") in ("tool_call_started", "tool_call_completed") and ev.get("IdempotencyKey")
         ]
+        if check_name in ("fork_new_operation_mode", "fork_continue_same_op"):
+            if "tool_call_started" not in event_types or "tool_call_completed" not in event_types or not tool_keys:
+                failures.append(f"{check_name} missing tool_call_started/tool_call_completed operation key evidence")
         if check_name == "fork_new_operation_mode":
             if sample.fork_side_effect_mode != "new_operation":
                 failures.append(f"fork_new_operation_mode requires fork_side_effect_mode='new_operation', got {sample.fork_side_effect_mode!r}")

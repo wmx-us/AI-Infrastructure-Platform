@@ -1,13 +1,12 @@
-import json
 import math
 from pathlib import Path
 
 from .judges import DeterministicRubricJudge, LLMJudge, evaluate_deterministic, find_forbidden_substrings
-from .models import CaseEvaluation, DiffReport, EvalCase, RunTraceSample, VersionMetrics
+from .models import CaseEvaluation, DiffReport, EvalCase, RunTraceSample, VersionMetrics, loads_lossless
 
 
 def load_dataset(path: str | Path) -> tuple[str, list[EvalCase]]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = loads_lossless(Path(path).read_text(encoding="utf-8"))
     version = str(raw["dataset_version"])
     cases = [
         EvalCase(
@@ -115,15 +114,59 @@ def _summarize_version(
 def _has_incomplete_spans(sample: RunTraceSample) -> bool:
     if sample.ancestor_pricing_status == "incomplete_spans":
         return True
-    llm_completed = sum(1 for ev in sample.events if ev.get("EventType") == "llm_call_completed")
-    llm_spans = sum(1 for sp in sample.spans if (sp.get("SpanKind") or sp.get("span_kind")) == "llm")
-    if llm_completed > llm_spans:
+    llm_comp_events = [ev for ev in sample.events if ev.get("EventType") == "llm_call_completed"]
+    ok_llm_spans = [
+        sp
+        for sp in sample.spans
+        if (sp.get("SpanKind") or sp.get("span_kind")) == "llm"
+        and str(sp.get("Status") or sp.get("status") or "ok") != "error"
+    ]
+    if len(llm_comp_events) > len(ok_llm_spans):
         return True
+    ok_llm_by_step: dict[str, int] = {}
+    for sp in ok_llm_spans:
+        step = str(sp.get("StepName") or sp.get("step_name") or "").strip()
+        if step:
+            ok_llm_by_step[step] = ok_llm_by_step.get(step, 0) + 1
+    for ev in llm_comp_events:
+        step = str(ev.get("StepName") or "").strip()
+        if step and ok_llm_by_step and ok_llm_by_step.get(step, 0) == 0:
+            return True
+
     has_own_tool_start = any(ev.get("EventType") == "tool_call_started" for ev in sample.events)
     has_own_tool_comp = any(ev.get("EventType") == "tool_call_completed" for ev in sample.events)
-    tool_spans = sum(1 for sp in sample.spans if (sp.get("SpanKind") or sp.get("span_kind")) == "tool")
-    if has_own_tool_start and has_own_tool_comp and tool_spans == 0:
+    ok_tool_spans = [
+        sp
+        for sp in sample.spans
+        if (sp.get("SpanKind") or sp.get("span_kind")) == "tool"
+        and str(sp.get("Status") or sp.get("status") or "ok") != "error"
+    ]
+    if has_own_tool_start and has_own_tool_comp and len(ok_tool_spans) == 0:
         return True
+    return False
+
+
+def _has_missing_fork_prefix(
+    comparison_mode: str,
+    b_sample: RunTraceSample,
+    b_eval: CaseEvaluation,
+    c_sample: RunTraceSample,
+    c_eval: CaseEvaluation,
+) -> bool:
+    if comparison_mode == "fork_aligned":
+        is_b_anc, is_c_anc, _ = _validate_fork_lineage(b_sample.case_id, b_sample, c_sample)
+        if is_b_anc and not c_sample.ancestor_chain:
+            ckpt_id = c_sample.forked_from_checkpoint_id
+            if ckpt_id not in b_sample.checkpoint_prefixes and not b_sample.has_checkpoint_prefixes and b_sample.prefix_cost_micros == 0 and b_eval.cost_micros > 0:
+                return True
+        if is_c_anc and not b_sample.ancestor_chain:
+            ckpt_id = b_sample.forked_from_checkpoint_id
+            if ckpt_id not in c_sample.checkpoint_prefixes and not c_sample.has_checkpoint_prefixes and c_sample.prefix_cost_micros == 0 and c_eval.cost_micros > 0:
+                return True
+    else:
+        for s in (b_sample, c_sample):
+            if s.parent_run_id and not s.has_ancestor_prefix and not s.ancestor_chain and s.ancestor_prefix_cost_micros == 0:
+                return True
     return False
 
 
@@ -371,6 +414,7 @@ def run_comparison(
     effective_cost_sum = 0
     unknown_pricing_total = 0
     incomplete_spans = False
+    incomplete_prefix = False
 
     for case in cases:
         key = (case.case_id, dataset_version)
@@ -385,6 +429,12 @@ def run_comparison(
         c_eval = evaluate_case(case, c_sample, judge)
         if _has_incomplete_spans(b_sample) or _has_incomplete_spans(c_sample):
             incomplete_spans = True
+        if _has_missing_fork_prefix(comparison_mode, b_sample, b_eval, c_sample, c_eval):
+            if comparison_mode == "fork_aligned":
+                raise ValueError(
+                    f"missing checkpoint_prefixes metadata for legacy fork_aligned comparison on case {case.case_id}"
+                )
+            incomplete_prefix = True
         unknown_pricing_total += (
             b_eval.unknown_pricing_spans
             + c_eval.unknown_pricing_spans
@@ -417,7 +467,11 @@ def run_comparison(
     base_metrics = _summarize_version(base_label, paired_base_samples, base_evals)
     cmp_metrics = _summarize_version(compare_label, paired_cmp_samples, cmp_evals)
     total_cases = len(cases)
-    pricing_status = "incomplete_spans" if incomplete_spans else ("partial_unknown_pricing" if unknown_pricing_total > 0 else "complete")
+    pricing_status = (
+        "incomplete_spans"
+        if incomplete_spans
+        else ("incomplete_prefix" if incomplete_prefix else ("partial_unknown_pricing" if unknown_pricing_total > 0 else "complete"))
+    )
 
     return DiffReport(
         dataset_version=dataset_version,

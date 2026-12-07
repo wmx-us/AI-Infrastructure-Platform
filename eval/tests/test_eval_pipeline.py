@@ -71,8 +71,8 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
         elif case.expected_status == "failed":
             events = [
                 {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
-                {"EventType": "tool_call_failed", "StepName": "tool_step", "IdempotencyKey": key},
-                {"EventType": "run_failed", "StepName": ""},
+                {"EventType": "tool_call_failed", "StepName": "tool_step", "IdempotencyKey": key, "Payload": {"error_code": "timeout", "error": "context deadline exceeded"}},
+                {"EventType": "run_failed", "StepName": "", "Payload": {"error": "context deadline exceeded"}},
             ]
     elif case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
         parent_run_id = f"parent-{case.case_id}"
@@ -663,6 +663,94 @@ class EvalPipelineTests(unittest.TestCase):
         s_empty_price.pricing_version = ""
         with self.assertRaises(ValueError):
             run_comparison(version, [c0, c1], [_make_sample_for_case(c0), s_empty_price], [_make_sample_for_case(c0), _make_sample_for_case(c1)])
+
+    def test_adr0015_error_span_masking_fault_reasons_empty_keys_legacy_prefix_and_dataset(self):
+        import tempfile
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+
+        # 1. P1: Error Span on plan_step must NOT satisfy EventLLMCallCompleted(plan_step) -> incomplete_spans!
+        err_masked = _make_sample_for_case(c0)
+        err_masked.events.extend([
+            {"EventType": "llm_call_completed", "StepName": "plan_step"},
+            {"EventType": "llm_call_completed", "StepName": "synthesize_step"},
+        ])
+        err_masked.spans = [
+            {"SpanKind": "tool", "StepName": "tool_step", "Status": "ok", "DurationMs": 5, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
+            {"SpanKind": "llm", "StepName": "plan_step", "Status": "error", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 0},
+            {"SpanKind": "llm", "StepName": "synthesize_step", "Status": "ok", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216},
+        ]
+        rep_err = run_comparison(version, [c0], [_make_sample_for_case(c0)], [err_masked])
+        self.assertEqual(rep_err.pricing_status, "incomplete_spans")
+
+        # 2. P2: Wrong fault reasons rejected:
+        # (a) case-009: HTTP 503 with '429' inside reason string cannot pass 429 retry check.
+        c_429 = next(c for c in cases if c.case_id == "case-009")
+        sneaky_503 = _make_sample_for_case(c_429)
+        sneaky_503.events[0]["Payload"] = {"status_code": 503, "delay_ms": 200, "reason": "queue depth 429 upstream 503"}
+        ok, _ = evaluate_deterministic(c_429, sneaky_503)
+        self.assertFalse(ok)
+
+        # (b) case-011: split delay (50ms on 429, 1000ms on 503) cannot pass retry_after_s=1!
+        c_ra = next(c for c in cases if c.case_id == "case-011")
+        split_ra = _make_sample_for_case(c_ra)
+        split_ra.events = [
+            {"EventType": "llm_call_retrying", "StepName": "plan_step", "Payload": {"status_code": 429, "delay_ms": 50}},
+            {"EventType": "llm_call_retrying", "StepName": "plan_step", "Payload": {"status_code": 503, "delay_ms": 1000}},
+            *split_ra.events[1:],
+        ]
+        ok, _ = evaluate_deterministic(c_ra, split_ra)
+        self.assertFalse(ok)
+
+        # (c) case-028: validation failure on tool_call_failed cannot pass timeout case!
+        c_to = next(c for c in cases if c.case_id == "case-028")
+        bad_to = _make_sample_for_case(c_to)
+        bad_to.events[1]["Payload"] = {"error_code": "validation_error", "error": "missing field"}
+        ok, _ = evaluate_deterministic(c_to, bad_to)
+        self.assertFalse(ok)
+
+        # (d) case-032/033: stripped tool events/spans cannot pass with empty tool_keys!
+        for cid in ("case-032", "case-033"):
+            c_fk = next(c for c in cases if c.case_id == cid)
+            stripped = _make_sample_for_case(c_fk)
+            stripped.events = []
+            stripped.spans = [{"SpanKind": "llm", "DurationMs": 10, "InputTokens": 10, "OutputTokens": 10, "CostMicros": 50}]
+            ok, _ = evaluate_deterministic(c_fk, stripped)
+            self.assertFalse(ok, f"{cid} passed without tool key evidence")
+
+        # 3. Legacy 4c47b54 export missing checkpoint_prefixes/ancestor_prefix fails fork_aligned & marks incomplete_prefix in paired!
+        leg_parent = sample_from_record({
+            "case_id": c0.case_id, "dataset_version": version,
+            "run": {"ID": "leg-A", "Status": "completed", "ModelID": "gpt-4.1-mini", "PromptVersion": "v1", "PricingVersion": "2026-12", "OutputPayload": {"ticket_id": "T1", "order_id": 9007199254740993}},
+            "events": [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k"}, {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k", "Payload": {"receipt": {"ticket_id": "T1"}}}],
+            "spans": [{"SpanKind": "tool", "DurationMs": 5, "CostMicros": 50}, {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 500, "OutputTokens": 200, "CostMicros": 520}],
+        }, version)
+        leg_child = sample_from_record({
+            "case_id": c0.case_id, "dataset_version": version,
+            "run": {"ID": "leg-B", "Status": "completed", "ModelID": "gpt-4.1-mini", "PromptVersion": "v1", "PricingVersion": "2026-12", "ParentRunID": "leg-A", "ForkedFromCheckpointID": "ckpt-tool", "OutputPayload": {"ticket_id": "T1", "order_id": 9007199254740993}},
+            "events": [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k"}, {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k", "Payload": {"receipt": {"ticket_id": "T1"}}}],
+            "spans": [{"SpanKind": "tool", "DurationMs": 5, "CostMicros": 50}, {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216}],
+        }, version)
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0], [leg_parent], [leg_child], comparison_mode="fork_aligned")
+        rep_leg_paired = run_comparison(version, [c0], [leg_parent], [leg_child], comparison_mode="full_run_paired")
+        self.assertEqual(rep_leg_paired.pricing_status, "incomplete_prefix")
+
+        # 4. Custom dataset exact_int_checks preserve >53-bit .0 and e-1 floats via load_dataset!
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as tf:
+            json.dump({
+                "dataset_version": "custom-v1",
+                "cases": [{
+                    "case_id": "c-big", "category": "security_and_fork", "input": {},
+                    "expected_status": "completed", "required_keys": ["summary"],
+                    "exact_int_checks": {"order_id": 9007199254740993}, "forbidden_substrings": [],
+                }],
+            }, tf)
+            tf.flush()
+            raw_txt = Path(tf.name).read_text(encoding="utf-8").replace("9007199254740993", "90071992547409930e-1")
+            Path(tf.name).write_text(raw_txt, encoding="utf-8")
+            _, loaded_custom = load_dataset(tf.name)
+            self.assertEqual(loaded_custom[0].exact_int_checks["order_id"], 9007199254740993)
 
 
 if __name__ == "__main__":

@@ -1,31 +1,9 @@
 import argparse
-from decimal import Decimal, InvalidOperation
-import json
 from pathlib import Path
 
 from .client import ControlPlaneClient
-from .models import RunTraceSample
+from .models import RunTraceSample, loads_lossless
 from .runner import load_dataset, run_comparison
-
-_MAX_SAFE_JS_INT = 9007199254740991
-
-
-def _parse_lossless_float(raw: str) -> int | float:
-    try:
-        dec = Decimal(raw)
-    except InvalidOperation:
-        return float(raw)
-    if dec.is_finite() and dec == dec.to_integral_value():
-        iv = int(dec)
-        if abs(iv) > _MAX_SAFE_JS_INT:
-            return iv
-    return float(raw)
-
-
-def loads_lossless(raw_text: str) -> object:
-    """Decodes JSON while preserving exact integers written as floats/scientific notation
-    (e.g. 9007199254740993.0, 9.007199254740993e15, 90071992547409930e-1) beyond 53 bits."""
-    return json.loads(raw_text, parse_float=_parse_lossless_float)
 
 
 def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str = "") -> RunTraceSample:
@@ -57,6 +35,8 @@ def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str =
             fork_side_effect_mode=str(run.get("ForkSideEffectMode", "")),
             ancestor_chain=list(item.get("ancestor_chain") or []),
             checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
+            has_checkpoint_prefixes="checkpoint_prefixes" in item,
+            has_ancestor_prefix="ancestor_prefix" in item,
         )
 
     anc = item.get("ancestor_prefix") or {}

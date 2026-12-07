@@ -1,5 +1,27 @@
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+import json
 from typing import Any
+
+_MAX_SAFE_JS_INT = 9007199254740991
+
+
+def _parse_lossless_float(raw: str) -> int | float:
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return float(raw)
+    if dec.is_finite() and dec == dec.to_integral_value():
+        iv = int(dec)
+        if abs(iv) > _MAX_SAFE_JS_INT:
+            return iv
+    return float(raw)
+
+
+def loads_lossless(raw_text: str) -> object:
+    """Decodes JSON while preserving exact integers written as floats/scientific notation
+    (e.g. 9007199254740993.0, 9.007199254740993e15, 90071992547409930e-1) beyond 53 bits."""
+    return json.loads(raw_text, parse_float=_parse_lossless_float)
 
 
 @dataclass(frozen=True)
@@ -42,6 +64,8 @@ class RunTraceSample:
     fork_side_effect_mode: str = ""
     ancestor_chain: list[dict[str, Any]] = field(default_factory=list)
     checkpoint_prefixes: dict[str, dict[str, int]] = field(default_factory=dict)
+    has_checkpoint_prefixes: bool = True
+    has_ancestor_prefix: bool = True
 
 
 @dataclass
