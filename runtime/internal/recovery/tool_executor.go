@@ -464,6 +464,15 @@ func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt 
 func (e *Executor) persistDefiniteFailure(ctx context.Context, req ToolRequest, toolErr error) error {
 	failedStatus := domain.RunStatusFailed
 	safeErr := domain.SanitizeErrorMessage(toolErr.Error())
+	failPayload := map[string]any{
+		"tool_name": req.ToolName,
+		"error":     safeErr,
+	}
+	if errors.Is(toolErr, context.DeadlineExceeded) {
+		failPayload["error_code"] = "timeout"
+	} else if errors.Is(toolErr, context.Canceled) {
+		failPayload["error_code"] = "cancelled"
+	}
 	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
 		RunID:        req.RunID,
 		WorkerID:     req.WorkerID,
@@ -476,10 +485,7 @@ func (e *Executor) persistDefiniteFailure(ctx context.Context, req ToolRequest, 
 				StepName:       req.StepName,
 				IdempotencyKey: req.IdempotencyKey,
 				ToolCapability: req.Capability,
-				Payload: domain.RedactPayload(map[string]any{
-					"tool_name": req.ToolName,
-					"error":     safeErr,
-				}),
+				Payload:        domain.RedactPayload(failPayload),
 			},
 			{
 				EventType: domain.EventRunFailed,

@@ -140,6 +140,21 @@ func BuildForkMetadata(
 	ckpt domain.Checkpoint,
 	targetMode domain.ForkSideEffectMode,
 ) (mergedInput json.RawMessage, storedOverrides json.RawMessage, err error) {
+	return BuildForkMetadataWithStore(context.Background(), nil, snapshot, overrides, parent, parentEvents, ckpt, targetMode)
+}
+
+// BuildForkMetadataWithStore resolves inherited tool keys across the full ancestor chain when
+// st != nil, rejecting continue_same_operation forks whenever any ancestor has ambiguous keys.
+func BuildForkMetadataWithStore(
+	ctx context.Context,
+	st RunStore,
+	snapshot json.RawMessage,
+	overrides json.RawMessage,
+	parent domain.Run,
+	parentEvents []domain.Event,
+	ckpt domain.Checkpoint,
+	targetMode domain.ForkSideEffectMode,
+) (mergedInput json.RawMessage, storedOverrides json.RawMessage, err error) {
 	cleanSnap, err := domain.SanitizeJSONObject(snapshot)
 	if err != nil {
 		return nil, nil, fmt.Errorf("checkpoint snapshot: %w", err)
@@ -158,9 +173,10 @@ func BuildForkMetadata(
 		return nil, nil, err
 	}
 
-	// Never let caller override internal inherited key tracking directly;
+	// Never let caller override internal inherited/ambiguity key tracking directly;
 	// new_operation forks intentionally start with a clean slate.
 	delete(overMap, "_inherited_tool_keys")
+	delete(overMap, "_ambiguous_tool_keys")
 	for k, v := range overMap {
 		baseMap[k] = v
 	}
@@ -173,7 +189,13 @@ func BuildForkMetadata(
 			}
 		}
 		if ckpt.StepName == "plan_step" || ckpt.StepName == "tool_step" {
-			stepKey, kErr := ResolveParentStepKey(parent, parentEvents, "tool_step")
+			var stepKey string
+			var kErr error
+			if st != nil {
+				stepKey, kErr = ResolveEffectiveToolKey(ctx, st, parent, "tool_step")
+			} else {
+				stepKey, kErr = ResolveParentStepKey(parent, parentEvents, "tool_step")
+			}
 			if kErr != nil {
 				return nil, nil, kErr
 			}
@@ -472,36 +494,88 @@ func buildLineageChain(ctx context.Context, st RunStore, leaf domain.Run, leafSp
 	return chain, nil
 }
 
+func isEventReusedByChild(ev domain.Event, childCkpt domain.Checkpoint) bool {
+	if ev.Seq <= childCkpt.CoveredEventSeq {
+		return true
+	}
+	ckptRank := pipelineStepRank(childCkpt.StepName)
+	evRank := pipelineStepRank(ev.StepName)
+	return ckptRank > 0 && evRank > 0 && evRank < ckptRank
+}
+
 func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
-	for _, hop := range chain {
-		llmCompleted := 0
+	for i, hop := range chain {
+		isLeaf := i == len(chain)-1
+		var childCkpt domain.Checkpoint
+		if !isLeaf {
+			childCkpt = chain[i+1].ForkCkpt
+		}
+
+		llmCompTotal := 0
+		llmCompSteps := make(map[string]struct{})
 		hasOwnToolStart := false
 		hasOwnToolComp := false
+		toolCompSteps := make(map[string]struct{})
+
 		for _, ev := range hop.Events {
+			if !isLeaf && !isEventReusedByChild(ev, childCkpt) {
+				continue
+			}
 			switch ev.EventType {
 			case domain.EventLLMCallCompleted:
-				llmCompleted++
+				llmCompTotal++
+				if ev.StepName != "" {
+					llmCompSteps[ev.StepName] = struct{}{}
+				}
 			case domain.EventToolCallStarted:
 				hasOwnToolStart = true
 			case domain.EventToolCallCompleted:
 				hasOwnToolComp = true
+				if ev.StepName != "" {
+					toolCompSteps[ev.StepName] = struct{}{}
+				}
 			}
 		}
-		llmSpans := 0
-		toolSpans := 0
+
+		okLLMTotal := 0
+		okLLMStepCounts := make(map[string]int)
+		okToolTotal := 0
+		okToolStepCounts := make(map[string]int)
 		for _, sp := range hop.Spans {
+			if sp.Status != domain.SpanStatusOK {
+				continue
+			}
 			switch sp.SpanKind {
 			case domain.SpanKindLLM:
-				llmSpans++
+				okLLMTotal++
+				if sp.StepName != "" {
+					okLLMStepCounts[sp.StepName]++
+				}
 			case domain.SpanKindTool:
-				toolSpans++
+				okToolTotal++
+				if sp.StepName != "" {
+					okToolStepCounts[sp.StepName]++
+				}
 			}
 		}
-		if llmCompleted > llmSpans {
+
+		if llmCompTotal > okLLMTotal {
 			return true
 		}
-		if hasOwnToolStart && hasOwnToolComp && toolSpans == 0 {
-			return true
+		for step := range llmCompSteps {
+			if okLLMStepCounts[step] == 0 {
+				return true
+			}
+		}
+		if hasOwnToolStart && hasOwnToolComp {
+			if okToolTotal == 0 {
+				return true
+			}
+			for step := range toolCompSteps {
+				if okToolStepCounts[step] == 0 {
+					return true
+				}
+			}
 		}
 	}
 	return false

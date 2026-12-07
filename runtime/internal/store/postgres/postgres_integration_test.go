@@ -666,8 +666,8 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 8 {
-		t.Fatalf("expected 8 incremental migrations (0002..0009) after baseline adoption, got %v", applied)
+	if len(applied) != 9 {
+		t.Fatalf("expected 9 incremental migrations (0002..0010) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -1011,8 +1011,8 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 	if err != nil {
 		t.Fatalf("upgrade 0005 -> latest failed: %v", err)
 	}
-	if len(applied) != 4 {
-		t.Fatalf("expected 0006, 0007, 0008, 0009 applied, got %v", applied)
+	if len(applied) != 5 {
+		t.Fatalf("expected 0006..0010 applied, got %v", applied)
 	}
 	st := postgres.New(db)
 	upgradedChild, err := st.GetRun(ctx, childID)
@@ -1184,5 +1184,60 @@ func TestPostgresIntegration_0009ConflictingIntentsAlignsOnCompletedKey(t *testi
 	}
 	if effD, err := store.ResolveEffectiveToolKey(ctx, st, forkD, "tool_step"); err != nil || effD != "key-A" {
 		t.Fatalf("forkD effective key should match inherited key-A, got %q err=%v", effD, err)
+	}
+}
+
+func TestPostgresIntegration_0010NestedAmbiguityRejectedAcrossGrandchildFork(t *testing.T) {
+	// Test both 0009->0010 migration scenarios:
+	// (a) root has [started(A), started(B)], 0 completed -> child inherited stale A under 0009
+	// (b) root has [completed(A), completed(B)] -> child inherited stale B under 0009
+	// After 0010, child._inherited_tool_keys must be stripped AND ForkRun(child, continue_same_operation) must return ErrAmbiguousToolKey!
+	db, _, _ := openIsolatedTestDB(t, true, "0009")
+	migrationsDir := "../../../migrations"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var childUnconf, ckUnconf, childTwoComp, ckTwoComp string
+	_ = db.QueryRowContext(ctx, `
+		WITH r AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, input_payload) VALUES ('pg-10', 'th1', 'tr1', 'demo_echo', 'running', 3, '{}'::jsonb) RETURNING id),
+		ev AS (INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, payload) SELECT r.id, v.seq, 'tool_call_started', 'tool_step', v.ftok, v.k, '{}'::jsonb FROM r CROSS JOIN (VALUES (2,1,'A'),(3,2,'B')) v(seq,ftok,k)),
+		ckp AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th1', 'tool_step', 1, '{}'::jsonb FROM r RETURNING id, run_id),
+		ch AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload) SELECT 'pg-10', 'th1', 'tr1c', 'demo_echo', 'completed', ckp.run_id, ckp.id, 'tool_step', 'continue_same_operation', '{"_inherited_tool_keys":{"tool_step":"A"}}'::jsonb, '{}'::jsonb FROM ckp RETURNING id),
+		ckc AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th1', 'tool_step', 1, '{}'::jsonb FROM ch RETURNING id, run_id)
+		SELECT run_id::text || ',' || id::text FROM ckc;
+	`).Scan(&childUnconf)
+	parts1 := strings.Split(childUnconf, ",")
+	childUnconf, ckUnconf = parts1[0], parts1[1]
+
+	_ = db.QueryRowContext(ctx, `
+		WITH r AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, input_payload) VALUES ('pg-10', 'th2', 'tr2', 'demo_echo', 'completed', 5, '{}'::jsonb) RETURNING id),
+		ev AS (INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, payload) SELECT r.id, v.seq, v.et, 'tool_step', v.ftok, v.k, '{}'::jsonb FROM r CROSS JOIN (VALUES (2,'tool_call_started',1,'A'),(3,'tool_call_completed',1,'A'),(4,'tool_call_started',2,'B'),(5,'tool_call_completed',2,'B')) v(seq,et,ftok,k)),
+		ckp AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th2', 'tool_step', 1, '{}'::jsonb FROM r RETURNING id, run_id),
+		ch AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload) SELECT 'pg-10', 'th2', 'tr2c', 'demo_echo', 'completed', ckp.run_id, ckp.id, 'tool_step', 'continue_same_operation', '{"_inherited_tool_keys":{"tool_step":"B"}}'::jsonb, '{}'::jsonb FROM ckp RETURNING id),
+		ckc AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th2', 'tool_step', 1, '{}'::jsonb FROM ch RETURNING id, run_id)
+		SELECT run_id::text || ',' || id::text FROM ckc;
+	`).Scan(&childTwoComp)
+	parts2 := strings.Split(childTwoComp, ",")
+	childTwoComp, ckTwoComp = parts2[0], parts2[1]
+
+	if _, err := migrate.Up(ctx, db, migrationsDir, ""); err != nil {
+		t.Fatalf("upgrade 0009 -> 0010 failed: %v", err)
+	}
+	st := postgres.New(db)
+	for _, tc := range []struct {
+		id, ck string
+	}{{childUnconf, ckUnconf}, {childTwoComp, ckTwoComp}} {
+		got, err := st.GetRun(ctx, tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(store.ExtractInheritedToolKeys(got.ForkOverrides)) != 0 {
+			t.Fatalf("expected 0010 to strip _inherited_tool_keys on child of ambiguous root, got %s", string(got.ForkOverrides))
+		}
+		if _, _, fErr := st.ForkRun(ctx, store.ForkRunInput{
+			ParentRunID: tc.id, CheckpointID: tc.ck, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+		}); !errors.Is(fErr, domain.ErrAmbiguousToolKey) {
+			t.Fatalf("expected nested continue_same_operation fork on %s to fail with ErrAmbiguousToolKey, got %v", tc.id, fErr)
+		}
 	}
 }

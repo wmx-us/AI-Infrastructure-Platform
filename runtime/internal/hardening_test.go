@@ -1044,3 +1044,116 @@ func TestHardening4_ConflictingKeysAmbiguity_MultiHopLCA_MissingSpans_IdemPayloa
 		}
 	}
 }
+
+func TestHardening5_ADR0015_ErrorSpanMasking_StepBoundary_AndNestedAmbiguityFork(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(nil)
+	rec := telemetry.NewRecorder(st, newFakeClock().Now)
+
+	// 1. P1: Error Span on plan_step + ok Span missing for EventLLMCallCompleted(plan_step) -> incomplete_spans!
+	rErr, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th", TraceID: "tr-e", TaskType: "ticket_agent"})
+	acqE, _ := st.AcquireOrTakeoverLease(ctx, "w-e", 30*time.Second, "ticket_agent")
+	_ = st.RecordSpan(ctx, domain.Span{
+		RunID: rErr.ID, TenantID: "t1", TraceID: "tr-e", SpanID: "sp-err", Name: "gen_ai.chat",
+		SpanKind: domain.SpanKindLLM, StepName: "plan_step", Status: domain.SpanStatusError, CostMicros: 0,
+	})
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rErr.ID, WorkerID: "w-e", FencingToken: acqE.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"input_tokens":320,"output_tokens":110,"cost_micros":304,"content":"plan"}`)},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: json.RawMessage(`{"input_tokens":180,"output_tokens":90,"cost_micros":216,"content":"synth"}`)},
+		},
+	})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: rErr.ID, TenantID: "t1", TraceID: "tr-e", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	dSelf, err := st.DiffRuns(ctx, rErr.ID, rErr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dSelf.PricingStatus != "incomplete_spans" {
+		t.Fatalf("expected error Span not to mask missing ok plan_step Span -> incomplete_spans, got %q", dSelf.PricingStatus)
+	}
+
+	// 2. P2-D case 1: Child forked BEFORE plan_step (seq 1) from rErr (which lacks plan/synth ok spans after fork) -> complete!
+	ckBeforePlan, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rErr.ID, WorkerID: "w-e", FencingToken: acqE.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "plan_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	// Force CoveredEventSeq to 1 (pre-plan boundary) to mirror real checkpoint taken before plan_step events.
+	_ = ckBeforePlan
+	stBoundary := memory.New(nil)
+	recB := telemetry.NewRecorder(stBoundary, newFakeClock().Now)
+	pRun, _, _ := stBoundary.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th", TraceID: "tr-b", TaskType: "demo_echo"})
+	acqP, _ := stBoundary.AcquireOrTakeoverLease(ctx, "w-p", 30*time.Second, "demo_echo")
+	ckPPlan, _ := stBoundary.CommitTransaction(ctx, store.CommitRequest{
+		RunID: pRun.ID, WorkerID: "w-p", FencingToken: acqP.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "plan_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	_, _ = stBoundary.CommitTransaction(ctx, store.CommitRequest{
+		RunID: pRun.ID, WorkerID: "w-p", FencingToken: acqP.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"content":"p"}`)},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: json.RawMessage(`{"content":"s"}`)},
+		},
+	})
+	_, _ = recB.Start(telemetry.SpanInput{RunID: pRun.ID, TenantID: "t1", TraceID: "tr-b", Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	// Notice pRun is missing synthesize_step ok Span! Now fork child BEFORE plan_step and give child complete 570/700 spans!
+	cClean, _, _ := stBoundary.ForkRun(ctx, store.ForkRunInput{ParentRunID: pRun.ID, CheckpointID: ckPPlan.Checkpoint.ID})
+	acqCClean, _ := stBoundary.AcquireOrTakeoverLease(ctx, "w-cc", 30*time.Second, "demo_echo")
+	for acqCClean.Run.ID != cClean.ID {
+		acqCClean, _ = stBoundary.AcquireOrTakeoverLease(ctx, "w-cc", 30*time.Second, "demo_echo")
+	}
+	_, _ = stBoundary.CommitTransaction(ctx, store.CommitRequest{
+		RunID: cClean.ID, WorkerID: "w-cc", FencingToken: acqCClean.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"content":"p"}`)},
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "k-clean"},
+			{EventType: domain.EventToolCallCompleted, StepName: "tool_step", IdempotencyKey: "k-clean"},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: json.RawMessage(`{"content":"s"}`)},
+		},
+	})
+	_, _ = recB.Start(telemetry.SpanInput{RunID: cClean.ID, TenantID: "t1", TraceID: "tr-c", Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recB.Start(telemetry.SpanInput{RunID: cClean.ID, TenantID: "t1", TraceID: "tr-c", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recB.Start(telemetry.SpanInput{RunID: cClean.ID, TenantID: "t1", TraceID: "tr-c", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+	cCleanSpans, _ := stBoundary.ListSpans(ctx, cClean.ID)
+	_, cCleanInc, lErr := store.ComputeExportLineageChain(ctx, stBoundary, cClean, cCleanSpans)
+	if lErr != nil || cCleanInc {
+		t.Fatalf("expected child with 0 reused spans from pRun to report complete (inc=false), got inc=%v err=%v", cCleanInc, lErr)
+	}
+
+	// 3. P2: Nested child of ambiguous ancestor must ALSO fail ForkRun(continue_same_operation) with ErrAmbiguousToolKey!
+	ambRoot, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th-a", TraceID: "tr-a", TaskType: "demo_echo"})
+	acqAmb, _ := st.AcquireOrTakeoverLease(ctx, "w-a", 30*time.Second, "demo_echo")
+	for acqAmb.Run.ID != ambRoot.ID {
+		acqAmb, _ = st.AcquireOrTakeoverLease(ctx, "w-a", 30*time.Second, "demo_echo")
+	}
+	ckAmbTool, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambRoot.ID, WorkerID: "w-a", FencingToken: acqAmb.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	// Child created with new_operation before root emitted ambiguous keys, or legacy child without own tools:
+	legacyChild, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: ambRoot.ID, CheckpointID: ckAmbTool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	acqLC, _ := st.AcquireOrTakeoverLease(ctx, "w-lc", 30*time.Second, "demo_echo")
+	for acqLC.Run.ID != legacyChild.ID {
+		acqLC, _ = st.AcquireOrTakeoverLease(ctx, "w-lc", 30*time.Second, "demo_echo")
+	}
+	ckChildTool, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: legacyChild.ID, WorkerID: "w-lc", FencingToken: acqLC.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	// Now root acquires conflicting keys [A, B]!
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambRoot.ID, WorkerID: "w-a", FencingToken: acqAmb.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallCompleted, StepName: "tool_step", IdempotencyKey: "k-A"},
+			{EventType: domain.EventToolCallCompleted, StepName: "tool_step", IdempotencyKey: "k-B"},
+		},
+	})
+	if _, _, fErr := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: legacyChild.ID, CheckpointID: ckChildTool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	}); !errors.Is(fErr, domain.ErrAmbiguousToolKey) {
+		t.Fatalf("expected nested continue_same_operation fork on ambiguous ancestor to fail with ErrAmbiguousToolKey, got %v", fErr)
+	}
+}

@@ -901,7 +901,7 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 	if err != nil {
 		return domain.Run{}, false, err
 	}
-	mergedInput, storedOverrides, err := store.BuildForkMetadata(ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt, mode)
+	mergedInput, storedOverrides, err := store.BuildForkMetadataWithStore(ctx, s, ckpt.StateSnapshot, in.InputOverrides, parent, parentEvents, ckpt, mode)
 	if err != nil {
 		return domain.Run{}, false, err
 	}

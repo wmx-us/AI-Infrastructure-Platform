@@ -371,7 +371,7 @@ func newRuntimePool(
 				return err
 			}
 		} else {
-			synthResp, err := runSynthesizeStep(execCtx, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
+			synthResp, err := runSynthesizeStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 				return err
@@ -428,20 +428,20 @@ func runPlanStep(
 		})
 	}
 
+	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 320, 110)
+	costStatus := "unknown_pricing"
+	if known {
+		costStatus = "priced"
+	}
 	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
 		RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
 		Events: []store.NewEvent{
 			{EventType: domain.EventStepStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"step": "plan_step", "attempt": 1})},
 			{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
-			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25, "content": `{"plan":"completed"}`})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 25, "content": `{"plan":"completed"}`})},
 		},
 	}); err != nil {
 		return llm.ChatResponse{}, err
-	}
-	costMicros, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), acq.Run.ModelID, acq.Run.PricingVersion, 320, 110)
-	costStatus := "unknown_pricing"
-	if known {
-		costStatus = "priced"
 	}
 	llmSpan := rec.Start(telemetry.SpanInput{
 		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
@@ -458,6 +458,7 @@ func runPlanStep(
 
 func runSynthesizeStep(
 	ctx context.Context,
+	s store.RunStore,
 	rec *telemetry.Recorder,
 	gw *llm.GatewayClient,
 	parentSpanID, workerID string,
@@ -482,6 +483,16 @@ func runSynthesizeStep(
 	costStatus := "unknown_pricing"
 	if known {
 		costStatus = "priced"
+	}
+	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
+		RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventStepStarted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"step": "synthesize_step", "attempt": 1})},
+			{EventType: domain.EventLLMCallStarted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 180, "output_tokens": 90, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 20, "content": "completed"})},
+		},
+	}); err != nil {
+		return llm.ChatResponse{}, err
 	}
 	synthSpan := rec.Start(telemetry.SpanInput{
 		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
@@ -743,7 +754,7 @@ func ensureLLMSpanForStep(
 		return err
 	}
 	for _, sp := range spans {
-		if sp.SpanKind == domain.SpanKindLLM && sp.StepName == stepName {
+		if sp.SpanKind == domain.SpanKindLLM && sp.StepName == stepName && sp.Status == domain.SpanStatusOK {
 			return nil
 		}
 	}
@@ -753,20 +764,27 @@ func ensureLLMSpanForStep(
 	costMicros := jsonNumberInt64(obj["cost_micros"])
 	costStatus, _ := obj["cost_status"].(string)
 	if costStatus == "" {
-		computed, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), run.ModelID, run.PricingVersion, inTok, outTok)
-		costMicros = computed
-		if known {
-			costStatus = "priced"
+		if inTok == 0 && outTok == 0 {
+			costStatus = "unknown_usage"
+			costMicros = 0
 		} else {
-			costStatus = "unknown_pricing"
+			computed, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), run.ModelID, run.PricingVersion, inTok, outTok)
+			costMicros = computed
+			if known {
+				costStatus = "priced"
+			} else {
+				costStatus = "unknown_pricing"
+			}
 		}
 	}
+	latencyMs := jsonNumberInt64(obj["latency_ms"])
 	span := rec.Start(telemetry.SpanInput{
 		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
 		ParentSpanID: parentSpanID, Name: "gen_ai.chat", Kind: domain.SpanKindLLM,
 		StepName: stepName, GenAISystem: "recovered_from_event",
 		ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
-		StartedAt: ev.CreatedAt,
+		StartedAt:        ev.CreatedAt,
+		DurationOverride: &latencyMs,
 	})
 	_, finishErr := span.Finish(ctx, inTok, outTok, costMicros, nil, map[string]any{
 		"cost_status":    costStatus,
@@ -785,6 +803,7 @@ func ensureToolSpanForStep(
 	events []domain.Event,
 ) error {
 	hasOwnStart := false
+	var startEv *domain.Event
 	var compEv *domain.Event
 	for i := range events {
 		if events[i].StepName != stepName {
@@ -792,6 +811,9 @@ func ensureToolSpanForStep(
 		}
 		if events[i].EventType == domain.EventToolCallStarted {
 			hasOwnStart = true
+			if startEv == nil {
+				startEv = &events[i]
+			}
 		} else if events[i].EventType == domain.EventToolCallCompleted {
 			compEv = &events[i]
 		}
@@ -804,15 +826,22 @@ func ensureToolSpanForStep(
 		return err
 	}
 	for _, sp := range spans {
-		if sp.SpanKind == domain.SpanKindTool && sp.StepName == stepName {
+		if sp.SpanKind == domain.SpanKindTool && sp.StepName == stepName && sp.Status == domain.SpanStatusOK {
 			return nil
+		}
+	}
+	var durMs int64
+	if startEv != nil {
+		if d := compEv.CreatedAt.Sub(startEv.CreatedAt).Milliseconds(); d > 0 {
+			durMs = d
 		}
 	}
 	toolSpan := rec.Start(telemetry.SpanInput{
 		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
 		ParentSpanID: parentSpanID, Name: "tool.echo", Kind: domain.SpanKindTool,
 		StepName: stepName, ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
-		StartedAt: compEv.CreatedAt,
+		StartedAt:        compEv.CreatedAt,
+		DurationOverride: &durMs,
 	})
 	_, finishErr := toolSpan.Finish(ctx, 0, 0, 50, nil, map[string]any{
 		"cost_status":    "priced",

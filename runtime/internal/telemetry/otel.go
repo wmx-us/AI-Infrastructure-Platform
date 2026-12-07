@@ -28,9 +28,10 @@ type SpanInput struct {
 	PricingVersion string
 	InputTokens    int64
 	OutputTokens   int64
-	CostMicros     int64
-	StartedAt      time.Time
-	Attributes     map[string]any
+	CostMicros       int64
+	StartedAt        time.Time
+	DurationOverride *int64
+	Attributes       map[string]any
 }
 
 // Recorder records OTel GenAI spans into a durable RunStore.
@@ -49,8 +50,9 @@ func NewRecorder(s store.RunStore, nowFn func() time.Time) *Recorder {
 
 // ActiveSpan represents an in-progress OTel span awaiting Finish.
 type ActiveSpan struct {
-	rec  *Recorder
-	span domain.Span
+	rec              *Recorder
+	span             domain.Span
+	durationOverride *int64
 }
 
 // Start opens a new OTel GenAI span and returns an ActiveSpan handle.
@@ -61,7 +63,8 @@ func (r *Recorder) Start(in SpanInput) *ActiveSpan {
 	}
 	attrs := domain.RedactPayload(in.Attributes)
 	return &ActiveSpan{
-		rec: r,
+		rec:              r,
+		durationOverride: in.DurationOverride,
 		span: domain.Span{
 			RunID:          in.RunID,
 			TenantID:       in.TenantID,
@@ -116,6 +119,10 @@ func (a *ActiveSpan) Finish(ctx context.Context, inputTokens, outputTokens, cost
 	}
 	a.span.EndedAt = ended
 	dur := ended.Sub(a.span.StartedAt).Milliseconds()
+	if a.durationOverride != nil && *a.durationOverride >= 0 {
+		dur = *a.durationOverride
+		a.span.EndedAt = a.span.StartedAt.Add(time.Duration(dur) * time.Millisecond)
+	}
 	if dur < 0 {
 		dur = 0
 	}
