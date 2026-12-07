@@ -123,12 +123,16 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 		sleepFn = sleepContext
 	}
 
+	callSpanID := telemetry.NewSpanID()
+	workKey := fmt.Sprintf("llm:%s:%s:%s", req.RunID, req.StepName, callSpanID)
+
 	var span *telemetry.ActiveSpan
 	if c.Recorder != nil {
 		span = c.Recorder.Start(telemetry.SpanInput{
 			RunID:          req.RunID,
 			TenantID:       req.TenantID,
 			TraceID:        req.TraceID,
+			SpanID:         callSpanID,
 			ParentSpanID:   req.ParentSpanID,
 			Name:           "gen_ai.chat",
 			Kind:           domain.SpanKindLLM,
@@ -137,6 +141,7 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 			ModelID:        req.ModelID,
 			PromptVersion:  req.PromptVersion,
 			PricingVersion: req.PricingVersion,
+			Attributes:     map[string]any{"work_key": workKey},
 		})
 	}
 
@@ -154,6 +159,8 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 						"model_id":       req.ModelID,
 						"prompt_version": req.PromptVersion,
 						"attempt":        1,
+						"work_key":       workKey,
+						"span_id":        callSpanID,
 					}),
 				},
 			},
@@ -241,10 +248,24 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 								"cost_status":    costStatus,
 								"latency_ms":     time.Since(attemptStart).Milliseconds(),
 								"content":        content,
+								"work_key":       workKey,
+								"span_id":        callSpanID,
 							}),
 						},
 					},
 				}); err != nil {
+					// Gateway HTTP 2xx already incurred real token usage; flush the billable span
+					// using a non-cancelled context so takeover reconciliation never drops it.
+					if span != nil {
+						persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+						_, _ = span.Finish(persistCtx, promptTok, compTok, costMicros, nil, map[string]any{
+							"attempts":            attempt + 1,
+							"cost_status":         costStatus,
+							"work_key":            workKey,
+							"event_commit_failed": true,
+						})
+						cancel()
+					}
 					return ChatResponse{}, err
 				}
 			}
@@ -252,6 +273,7 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				if _, spanErr := span.Finish(ctx, promptTok, compTok, costMicros, nil, map[string]any{
 					"attempts":    attempt + 1,
 					"cost_status": costStatus,
+					"work_key":    workKey,
 				}); spanErr != nil {
 					return ChatResponse{}, spanErr
 				}

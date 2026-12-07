@@ -1240,4 +1240,102 @@ func TestPostgresIntegration_0010NestedAmbiguityRejectedAcrossGrandchildFork(t *
 			t.Fatalf("expected nested continue_same_operation fork on %s to fail with ErrAmbiguousToolKey, got %v", tc.id, fErr)
 		}
 	}
+
+	// Verify intermediate child with its OWN tool_call_started AND ambiguous grandparent ALSO fails with ErrAmbiguousToolKey,
+	// AND Postgres RecordSpan ON CONFLICT DO NOTHING deduplicates matching SpanID!
+	var midStartedID, ckMidStartedID string
+	var tmpRow string
+	_ = db.QueryRowContext(ctx, `
+		WITH r AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, input_payload) VALUES ('pg-10', 'th3', 'tr3', 'demo_echo', 'running', 3, '{}'::jsonb) RETURNING id),
+		ev AS (INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, payload) SELECT r.id, v.seq, 'tool_call_started', 'tool_step', v.ftok, v.k, '{}'::jsonb FROM r CROSS JOIN (VALUES (2,1,'G1'),(3,2,'G2')) v(seq,ftok,k)),
+		ckp AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th3', 'tool_step', 1, '{}'::jsonb FROM r RETURNING id, run_id),
+		ch AS (INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload) SELECT 'pg-10', 'th3', 'tr3c', 'demo_echo', 'completed', 2, ckp.run_id, ckp.id, 'tool_step', 'continue_same_operation', '{"_ambiguous_tool_keys":true}'::jsonb, '{}'::jsonb FROM ckp RETURNING id),
+		cev AS (INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, payload) SELECT ch.id, 2, 'tool_call_started', 'tool_step', 1, 'mid-k', '{}'::jsonb FROM ch),
+		ckc AS (INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) SELECT id, 'th3', 'tool_step', 1, '{}'::jsonb FROM ch RETURNING id, run_id)
+		SELECT run_id::text || ',' || id::text FROM ckc;
+	`).Scan(&tmpRow)
+	ps := strings.Split(tmpRow, ",")
+	midStartedID, ckMidStartedID = ps[0], ps[1]
+	if _, _, fErr := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: midStartedID, CheckpointID: ckMidStartedID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	}); !errors.Is(fErr, domain.ErrAmbiguousToolKey) {
+		t.Fatalf("expected middle run with own tool_call_started + ambiguous grandparent to return ErrAmbiguousToolKey, got %v", fErr)
+	}
+
+	dupSpan := domain.Span{
+		RunID: midStartedID, TenantID: "pg-10", TraceID: "tr3c", SpanID: "dedupe-span-id",
+		Name: "tool.echo", SpanKind: domain.SpanKindTool, StepName: "tool_step", Status: domain.SpanStatusOK,
+		CostMicros: 50, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}
+	if err := st.RecordSpan(ctx, dupSpan); err != nil {
+		t.Fatalf("first RecordSpan failed: %v", err)
+	}
+	if err := st.RecordSpan(ctx, dupSpan); err != nil {
+		t.Fatalf("duplicate RecordSpan should be idempotent (DO NOTHING), got %v", err)
+	}
+	listed, _ := st.ListSpans(ctx, midStartedID)
+	if len(listed) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated span row, got %d", len(listed))
+	}
+
+	// Simulate P1-A across two PG workers: Worker 1 pauses its original Span insert (with work_key/DeterministicSpanID)
+	// while lease expires, Worker 2 backfills & completes the run, then Worker 1's delayed Span lands in PG.
+	// Total billed work must stay 570 / 700 (not 874 / 1130).
+	lateRun, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "pg-10", ThreadID: "th-late", TraceID: "tr-late", TaskType: "demo_echo",
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+	})
+	acqW1, err := st.AcquireOrTakeoverLease(ctx, "pg-w1", 20*time.Millisecond, "demo_echo")
+	for err == nil && acqW1 != nil && acqW1.Run.ID != lateRun.ID {
+		acqW1, err = st.AcquireOrTakeoverLease(ctx, "pg-w1", 20*time.Millisecond, "demo_echo")
+	}
+	if err != nil || acqW1 == nil {
+		t.Fatalf("acquire lateRun failed: %v", err)
+	}
+	wkPlan := "demo:" + lateRun.ID + ":plan_step:ft1"
+	sidPlan := telemetry.DeterministicSpanID(wkPlan)
+	_, err = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: lateRun.ID, WorkerID: "pg-w1", FencingToken: acqW1.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"input_tokens":320,"output_tokens":110,"cost_micros":304,"cost_status":"priced","latency_ms":25,"work_key":"` + wkPlan + `","span_id":"` + sidPlan + `"}`)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("commit w1 plan event failed: %v", err)
+	}
+	// Let w1 lease expire, then w2 takes over, backfills sidPlan, adds tool+synth, and completes the run!
+	time.Sleep(40 * time.Millisecond)
+	acqW2, err := st.AcquireOrTakeoverLease(ctx, "pg-w2", 10*time.Second, "demo_echo")
+	if err != nil || acqW2 == nil || acqW2.Run.ID != lateRun.ID {
+		t.Fatalf("w2 takeover failed: acq=%v err=%v", acqW2, err)
+	}
+	doneStatus := domain.RunStatusCompleted
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: lateRun.ID, WorkerID: "pg-w2", FencingToken: acqW2.FencingToken, NextStatus: &doneStatus,
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: lateRun.ID + ":tool_step"},
+			{EventType: domain.EventToolCallCompleted, StepName: "tool_step", IdempotencyKey: lateRun.ID + ":tool_step"},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: json.RawMessage(`{"input_tokens":180,"output_tokens":90,"cost_micros":216,"cost_status":"priced","latency_ms":20}`)},
+		},
+	})
+	recPG := telemetry.NewRecorder(st, time.Now)
+	_, _ = recPG.Start(telemetry.SpanInput{RunID: lateRun.ID, TenantID: "pg-10", TraceID: "tr-late", SpanID: sidPlan, Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced", "work_key": wkPlan, "execution_mode": "span_backfill"})
+	_, _ = recPG.Start(telemetry.SpanInput{RunID: lateRun.ID, TenantID: "pg-10", TraceID: "tr-late", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = recPG.Start(telemetry.SpanInput{RunID: lateRun.ID, TenantID: "pg-10", TraceID: "tr-late", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	// Now Worker 1's delayed original RecordSpan lands after completion!
+	if err := st.RecordSpan(ctx, domain.Span{
+		RunID: lateRun.ID, TenantID: "pg-10", TraceID: "tr-late", SpanID: sidPlan,
+		Name: "gen_ai.plan", SpanKind: domain.SpanKindLLM, StepName: "plan_step", Status: domain.SpanStatusOK,
+		InputTokens: 320, OutputTokens: 110, CostMicros: 304, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("late RecordSpan errored: %v", err)
+	}
+	diffLate, err := store.ComputeRunDiffFromStore(ctx, st, lateRun.ID, lateRun.ID)
+	if err != nil {
+		t.Fatalf("ComputeRunDiffFromStore failed: %v", err)
+	}
+	if diffLate.EffectiveTotal.CostMicros != 570 || diffLate.EffectiveTotal.InputTokens+diffLate.EffectiveTotal.OutputTokens != 700 || diffLate.PricingStatus != "complete" {
+		t.Fatalf("expected late original span to keep exact 570/700/complete, got %+v", diffLate)
+	}
 }

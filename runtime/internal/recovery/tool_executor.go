@@ -244,11 +244,12 @@ func (e *Executor) ExecuteOrRecoverDetailed(ctx context.Context, req ToolRequest
 		if err := ctx.Err(); err != nil {
 			return ToolExecutionResult{DidExecuteDriver: false}, err
 		}
+		callStart := time.Now().UTC()
 		callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
 		outcome := trackedDriver.Execute(callCtx, req)
 		cancelCall()
 		if outcome.Err == nil && !outcome.Ambiguous {
-			rec, err := e.persistSuccess(ctx, req, outcome.Receipt)
+			rec, err := e.persistSuccess(ctx, req, outcome.Receipt, time.Since(callStart).Milliseconds())
 			return ToolExecutionResult{Receipt: rec, ReusedReceipt: false, DidExecuteDriver: trackedDriver.executed}, err
 		}
 		if outcome.Err != nil && !outcome.Ambiguous {
@@ -353,11 +354,12 @@ func (e *Executor) recoverIdempotent(ctx context.Context, req ToolRequest, drive
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		callStart := time.Now().UTC()
 		callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
 		outcome := driver.Execute(callCtx, req)
 		cancelCall()
 		if outcome.Err == nil && !outcome.Ambiguous {
-			return e.persistSuccess(ctx, req, outcome.Receipt)
+			return e.persistSuccess(ctx, req, outcome.Receipt, time.Since(callStart).Milliseconds())
 		}
 		if outcome.Err != nil && !outcome.Ambiguous {
 			return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
@@ -402,23 +404,25 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		lookupStart := time.Now().UTC()
 		lookupCtx, cancelLookup := withOptionalTimeout(ctx, req.CallTimeout)
 		lookup := driver.Lookup(lookupCtx, req)
 		cancelLookup()
 		if lookup.Err == nil {
 			switch lookup.Status {
 			case LookupStatusConfirmedApplied:
-				return e.persistSuccess(ctx, req, lookup.Receipt)
+				return e.persistSuccess(ctx, req, lookup.Receipt, time.Since(lookupStart).Milliseconds())
 
 			case LookupStatusConfirmedAbsent:
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+				callStart := time.Now().UTC()
 				callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
 				outcome := driver.Execute(callCtx, req)
 				cancelCall()
 				if outcome.Err == nil && !outcome.Ambiguous {
-					return e.persistSuccess(ctx, req, outcome.Receipt)
+					return e.persistSuccess(ctx, req, outcome.Receipt, time.Since(callStart).Milliseconds())
 				}
 				if outcome.Err != nil && !outcome.Ambiguous {
 					return nil, e.persistDefiniteFailure(ctx, req, outcome.Err)
@@ -436,7 +440,11 @@ func (e *Executor) recoverQueryable(ctx context.Context, req ToolRequest, driver
 	return nil, e.enterNeedsReconciliation(ctx, req, "queryable tool lookup exceeded reconciliation deadline")
 }
 
-func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt map[string]any) (map[string]any, error) {
+func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt map[string]any, latencyMs int64) (map[string]any, error) {
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+	workKey := fmt.Sprintf("tool:%s:%s:%s", req.RunID, req.StepName, req.IdempotencyKey)
 	_, err := e.store.CommitTransaction(ctx, store.CommitRequest{
 		RunID:        req.RunID,
 		WorkerID:     req.WorkerID,
@@ -449,8 +457,10 @@ func (e *Executor) persistSuccess(ctx context.Context, req ToolRequest, receipt 
 				IdempotencyKey: req.IdempotencyKey,
 				ToolCapability: req.Capability,
 				Payload: domain.RedactPayload(map[string]any{
-					"tool_name": req.ToolName,
-					"receipt":   receipt,
+					"tool_name":  req.ToolName,
+					"receipt":    receipt,
+					"latency_ms": latencyMs,
+					"work_key":   workKey,
 				}),
 			},
 		},

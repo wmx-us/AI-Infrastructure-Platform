@@ -5,6 +5,7 @@ package telemetry
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"time"
@@ -15,10 +16,11 @@ import (
 
 // SpanInput captures GenAI attributes for a recorded execution span.
 type SpanInput struct {
-	RunID          string
-	TenantID       string
-	TraceID        string
-	ParentSpanID   string
+	RunID            string
+	TenantID         string
+	TraceID          string
+	SpanID           string
+	ParentSpanID     string
 	Name           string
 	Kind           domain.SpanKind
 	StepName       string
@@ -61,6 +63,10 @@ func (r *Recorder) Start(in SpanInput) *ActiveSpan {
 	if started.IsZero() {
 		started = r.now().UTC()
 	}
+	spanID := in.SpanID
+	if spanID == "" {
+		spanID = newHexID(8)
+	}
 	attrs := domain.RedactPayload(in.Attributes)
 	return &ActiveSpan{
 		rec:              r,
@@ -69,7 +75,7 @@ func (r *Recorder) Start(in SpanInput) *ActiveSpan {
 			RunID:          in.RunID,
 			TenantID:       in.TenantID,
 			TraceID:        in.TraceID,
-			SpanID:         newHexID(8),
+			SpanID:         spanID,
 			ParentSpanID:   in.ParentSpanID,
 			Name:           in.Name,
 			SpanKind:       in.Kind,
@@ -132,6 +138,18 @@ func (a *ActiveSpan) Finish(ctx context.Context, inputTokens, outputTokens, cost
 		return domain.Span{}, err
 	}
 	return a.span, nil
+}
+
+// DeterministicSpanID derives a deterministic 16-hex OTel span_id from a work_key
+// so original span persistence and recovery backfill converge idempotently.
+func DeterministicSpanID(workKey string) string {
+	sum := sha256.Sum256([]byte(workKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+// NewSpanID returns a fresh random 16-hex OTel span_id.
+func NewSpanID() string {
+	return newHexID(8)
 }
 
 func newHexID(numBytes int) string {

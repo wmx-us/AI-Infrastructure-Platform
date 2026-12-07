@@ -143,8 +143,19 @@ func ParsePrincipalWithConfig(r *http.Request, cfg Config) (domain.Principal, er
 	}
 }
 
+func decodeHeaderValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "b64utf8:") {
+		encoded := strings.TrimPrefix(trimmed, "b64utf8:")
+		if dec, err := base64.RawURLEncoding.DecodeString(encoded); err == nil {
+			return strings.TrimSpace(string(dec))
+		}
+	}
+	return trimmed
+}
+
 func parseDevHeaders(r *http.Request) (domain.Principal, error) {
-	tenant := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	tenant := decodeHeaderValue(r.Header.Get("X-Tenant-ID"))
 	if tenant == "" {
 		return domain.Principal{}, fmt.Errorf("missing X-Tenant-ID header")
 	}
@@ -156,7 +167,7 @@ func parseDevHeaders(r *http.Request) (domain.Principal, error) {
 	if _, ok := rolePermissions[role]; !ok {
 		return domain.Principal{}, fmt.Errorf("unsupported role %q", roleStr)
 	}
-	subj := strings.TrimSpace(r.Header.Get("X-Subject"))
+	subj := decodeHeaderValue(r.Header.Get("X-Subject"))
 	if subj == "" {
 		subj = "anonymous"
 	}

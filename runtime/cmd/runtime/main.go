@@ -330,13 +330,20 @@ func newRuntimePool(
 				Args:           map[string]any{"worker": workerID, "fork_mode": string(acq.Run.ForkSideEffectMode)},
 			}, driver)
 			if !execRes.ReusedReceipt && execRes.DidExecuteDriver {
+				toolAttrs := map[string]any{"cost_status": "priced"}
+				toolSpanID := ""
+				if err == nil {
+					wk := fmt.Sprintf("tool:%s:%s:%s", acq.Run.ID, "tool_step", toolIdemKey)
+					toolSpanID = telemetry.DeterministicSpanID(wk)
+					toolAttrs["work_key"] = wk
+				}
 				toolSpan := rec.Start(telemetry.SpanInput{
 					RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-					ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
+					SpanID: toolSpanID, ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
 					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 					StartedAt: toolStart,
 				})
-				if _, spanErr := toolSpan.Finish(execCtx, 0, 0, 50, err, map[string]any{"cost_status": "priced"}); spanErr != nil {
+				if _, spanErr := toolSpan.Finish(execCtx, 0, 0, 50, err, toolAttrs); spanErr != nil {
 					_, _ = rootSpan.Finish(execCtx, 0, 0, 0, spanErr, nil)
 					return spanErr
 				}
@@ -371,12 +378,30 @@ func newRuntimePool(
 				return err
 			}
 		} else {
-			synthResp, err := runSynthesizeStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
-			if err != nil {
-				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
-				return err
+			alreadyBilledSynthSpan := false
+			if acq.Run.TaskType != "ticket_agent" {
+				existingSpans, spErr := s.ListSpans(execCtx, acq.Run.ID)
+				if spErr != nil {
+					_, _ = rootSpan.Finish(execCtx, 0, 0, 0, spErr, nil)
+					return spErr
+				}
+				for _, sp := range existingSpans {
+					if sp.SpanKind == domain.SpanKindLLM && sp.StepName == "synthesize_step" && sp.Status == domain.SpanStatusOK {
+						alreadyBilledSynthSpan = true
+						break
+					}
+				}
 			}
-			synthContent = synthResp.Content
+			if alreadyBilledSynthSpan {
+				synthContent = "completed"
+			} else {
+				synthResp, err := runSynthesizeStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq, planRespContent, receipt)
+				if err != nil {
+					_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
+					return err
+				}
+				synthContent = synthResp.Content
+			}
 		}
 
 		done := domain.RunStatusCompleted
@@ -433,25 +458,28 @@ func runPlanStep(
 	if known {
 		costStatus = "priced"
 	}
+	workKey := fmt.Sprintf("demo:%s:plan_step:ft%d", acq.Run.ID, acq.FencingToken)
+	spanID := telemetry.DeterministicSpanID(workKey)
 	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
 		RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
 		Events: []store.NewEvent{
 			{EventType: domain.EventStepStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"step": "plan_step", "attempt": 1})},
-			{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
-			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 25, "content": `{"plan":"completed"}`})},
+			{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1, "work_key": workKey, "span_id": spanID})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 25, "content": `{"plan":"completed"}`, "work_key": workKey, "span_id": spanID})},
 		},
 	}); err != nil {
 		return llm.ChatResponse{}, err
 	}
 	llmSpan := rec.Start(telemetry.SpanInput{
 		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-		ParentSpanID: parentSpanID, Name: "gen_ai.plan", Kind: domain.SpanKindLLM,
+		SpanID: spanID, ParentSpanID: parentSpanID, Name: "gen_ai.plan", Kind: domain.SpanKindLLM,
 		StepName: "plan_step", GenAISystem: "demo_sim",
 		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 	})
 	_, err := llmSpan.Finish(ctx, 320, 110, costMicros, nil, map[string]any{
 		"cost_status":    costStatus,
 		"execution_mode": "simulated",
+		"work_key":       workKey,
 	})
 	return llm.ChatResponse{Content: `{"plan":"completed"}`}, err
 }
@@ -484,25 +512,28 @@ func runSynthesizeStep(
 	if known {
 		costStatus = "priced"
 	}
+	workKey := fmt.Sprintf("demo:%s:synthesize_step:ft%d", acq.Run.ID, acq.FencingToken)
+	spanID := telemetry.DeterministicSpanID(workKey)
 	if _, err := s.CommitTransaction(ctx, store.CommitRequest{
 		RunID: acq.Run.ID, WorkerID: workerID, FencingToken: acq.FencingToken,
 		Events: []store.NewEvent{
 			{EventType: domain.EventStepStarted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"step": "synthesize_step", "attempt": 1})},
-			{EventType: domain.EventLLMCallStarted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
-			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 180, "output_tokens": 90, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 20, "content": "completed"})},
+			{EventType: domain.EventLLMCallStarted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1, "work_key": workKey, "span_id": spanID})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "synthesize_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 180, "output_tokens": 90, "cost_micros": costMicros, "cost_status": costStatus, "latency_ms": 20, "content": "completed", "work_key": workKey, "span_id": spanID})},
 		},
 	}); err != nil {
 		return llm.ChatResponse{}, err
 	}
 	synthSpan := rec.Start(telemetry.SpanInput{
 		RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
-		ParentSpanID: parentSpanID, Name: "gen_ai.synthesize", Kind: domain.SpanKindLLM,
+		SpanID: spanID, ParentSpanID: parentSpanID, Name: "gen_ai.synthesize", Kind: domain.SpanKindLLM,
 		StepName: "synthesize_step", GenAISystem: "demo_sim",
 		ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 	})
 	_, err := synthSpan.Finish(ctx, 180, 90, costMicros, nil, map[string]any{
 		"cost_status":    costStatus,
 		"execution_mode": "simulated",
+		"work_key":       workKey,
 	})
 	return llm.ChatResponse{Content: "completed"}, err
 }
@@ -749,16 +780,35 @@ func ensureLLMSpanForStep(
 	stepName string,
 	ev domain.Event,
 ) error {
+	obj := decodeObjectUseNumber(ev.Payload)
+	workKey, _ := obj["work_key"].(string)
+	targetSpanID, _ := obj["span_id"].(string)
+	if targetSpanID == "" && workKey != "" {
+		targetSpanID = telemetry.DeterministicSpanID(workKey)
+	}
+
 	spans, err := st.ListSpans(ctx, run.ID)
 	if err != nil {
 		return err
 	}
 	for _, sp := range spans {
-		if sp.SpanKind == domain.SpanKindLLM && sp.StepName == stepName && sp.Status == domain.SpanStatusOK {
-			return nil
+		if sp.SpanKind != domain.SpanKindLLM || sp.StepName != stepName || sp.Status != domain.SpanStatusOK {
+			continue
 		}
+		if targetSpanID != "" || workKey != "" {
+			spAttrs := decodeObjectUseNumber(sp.Attributes)
+			spWK, _ := spAttrs["work_key"].(string)
+			if (targetSpanID != "" && sp.SpanID == targetSpanID) || (workKey != "" && spWK == workKey) {
+				return nil
+			}
+			continue
+		}
+		return nil
 	}
-	obj := decodeObjectUseNumber(ev.Payload)
+	if targetSpanID == "" {
+		workKey = fmt.Sprintf("legacy:%s:%s:ev:%d", run.ID, stepName, ev.Seq)
+		targetSpanID = telemetry.DeterministicSpanID(workKey)
+	}
 	inTok := jsonNumberInt64(obj["input_tokens"])
 	outTok := jsonNumberInt64(obj["output_tokens"])
 	costMicros := jsonNumberInt64(obj["cost_micros"])
@@ -770,7 +820,9 @@ func ensureLLMSpanForStep(
 		} else {
 			computed, known := llm.ComputeCostMicros(llm.DefaultPricingTable(), run.ModelID, run.PricingVersion, inTok, outTok)
 			costMicros = computed
-			if known {
+			if inTok == 0 || outTok == 0 {
+				costStatus = "unknown_usage"
+			} else if known {
 				costStatus = "priced"
 			} else {
 				costStatus = "unknown_pricing"
@@ -778,18 +830,22 @@ func ensureLLMSpanForStep(
 		}
 	}
 	latencyMs := jsonNumberInt64(obj["latency_ms"])
+	attrs := map[string]any{
+		"cost_status":    costStatus,
+		"execution_mode": "span_backfill",
+	}
+	if workKey != "" {
+		attrs["work_key"] = workKey
+	}
 	span := rec.Start(telemetry.SpanInput{
 		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
-		ParentSpanID: parentSpanID, Name: "gen_ai.chat", Kind: domain.SpanKindLLM,
+		SpanID: targetSpanID, ParentSpanID: parentSpanID, Name: "gen_ai.chat", Kind: domain.SpanKindLLM,
 		StepName: stepName, GenAISystem: "recovered_from_event",
 		ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
 		StartedAt:        ev.CreatedAt,
 		DurationOverride: &latencyMs,
 	})
-	_, finishErr := span.Finish(ctx, inTok, outTok, costMicros, nil, map[string]any{
-		"cost_status":    costStatus,
-		"execution_mode": "span_backfill",
-	})
+	_, finishErr := span.Finish(ctx, inTok, outTok, costMicros, nil, attrs)
 	return finishErr
 }
 
@@ -805,7 +861,11 @@ func ensureToolSpanForStep(
 	hasOwnStart := false
 	var startEv *domain.Event
 	var compEv *domain.Event
+	leaseAcquired := make(map[int64]time.Time)
 	for i := range events {
+		if events[i].EventType == domain.EventLeaseAcquired {
+			leaseAcquired[events[i].FencingToken] = events[i].CreatedAt
+		}
 		if events[i].StepName != stepName {
 			continue
 		}
@@ -821,24 +881,50 @@ func ensureToolSpanForStep(
 	if !hasOwnStart || compEv == nil {
 		return nil
 	}
+	compObj := decodeObjectUseNumber(compEv.Payload)
+	workKey, _ := compObj["work_key"].(string)
+	if workKey == "" {
+		if compEv.IdempotencyKey != "" {
+			workKey = fmt.Sprintf("tool:%s:%s:%s", run.ID, stepName, compEv.IdempotencyKey)
+		} else {
+			workKey = fmt.Sprintf("tool:%s:%s:ev:%d", run.ID, stepName, compEv.Seq)
+		}
+	}
+	targetSpanID := telemetry.DeterministicSpanID(workKey)
+
 	spans, err := st.ListSpans(ctx, run.ID)
 	if err != nil {
 		return err
 	}
 	for _, sp := range spans {
-		if sp.SpanKind == domain.SpanKindTool && sp.StepName == stepName && sp.Status == domain.SpanStatusOK {
+		if sp.SpanKind != domain.SpanKindTool || sp.StepName != stepName || sp.Status != domain.SpanStatusOK {
+			continue
+		}
+		if sp.SpanID == targetSpanID {
+			return nil
+		}
+		spAttrs := decodeObjectUseNumber(sp.Attributes)
+		if spWK, _ := spAttrs["work_key"].(string); spWK == workKey || (spWK == "" && compEv.IdempotencyKey != "") {
 			return nil
 		}
 	}
 	var durMs int64
-	if startEv != nil {
+	if rawLat, hasLat := compObj["latency_ms"]; hasLat {
+		if v := jsonNumberInt64(rawLat); v > 0 {
+			durMs = v
+		}
+	} else if startEv != nil && startEv.FencingToken == compEv.FencingToken {
 		if d := compEv.CreatedAt.Sub(startEv.CreatedAt).Milliseconds(); d > 0 {
+			durMs = d
+		}
+	} else if acqAt, ok := leaseAcquired[compEv.FencingToken]; ok {
+		if d := compEv.CreatedAt.Sub(acqAt).Milliseconds(); d > 0 && d < 60_000 {
 			durMs = d
 		}
 	}
 	toolSpan := rec.Start(telemetry.SpanInput{
 		RunID: run.ID, TenantID: run.TenantID, TraceID: run.TraceID,
-		ParentSpanID: parentSpanID, Name: "tool.echo", Kind: domain.SpanKindTool,
+		SpanID: targetSpanID, ParentSpanID: parentSpanID, Name: "tool.echo", Kind: domain.SpanKindTool,
 		StepName: stepName, ModelID: run.ModelID, PromptVersion: run.PromptVersion, PricingVersion: run.PricingVersion,
 		StartedAt:        compEv.CreatedAt,
 		DurationOverride: &durMs,
@@ -846,6 +932,7 @@ func ensureToolSpanForStep(
 	_, finishErr := toolSpan.Finish(ctx, 0, 0, 50, nil, map[string]any{
 		"cost_status":    "priced",
 		"execution_mode": "span_backfill",
+		"work_key":       workKey,
 	})
 	return finishErr
 }

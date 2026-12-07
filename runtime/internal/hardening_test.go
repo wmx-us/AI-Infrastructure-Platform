@@ -1157,3 +1157,154 @@ func TestHardening5_ADR0015_ErrorSpanMasking_StepBoundary_AndNestedAmbiguityFork
 		t.Fatalf("expected nested continue_same_operation fork on ambiguous ancestor to fail with ErrAmbiguousToolKey, got %v", fErr)
 	}
 }
+
+type failOnEventTypeStore struct {
+	store.RunStore
+	failEventType domain.EventType
+	failOnce      bool
+	mu            sync.Mutex
+}
+
+func (f *failOnEventTypeStore) CommitTransaction(ctx context.Context, req store.CommitRequest) (*store.CommitResult, error) {
+	for _, ev := range req.Events {
+		if ev.EventType == f.failEventType {
+			f.mu.Lock()
+			shouldFail := !f.failOnce
+			f.failOnce = true
+			f.mu.Unlock()
+			if shouldFail {
+				return nil, errors.New("injected event commit failure")
+			}
+		}
+	}
+	return f.RunStore.CommitTransaction(ctx, req)
+}
+
+func TestHardening6_ADR0016_WorkUnitIdempotency_LostEvent_AndChainAmbiguity(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New(newFakeClock().Now)
+	rec := telemetry.NewRecorder(st, newFakeClock().Now)
+
+	// 1. P1-A: Deterministic SpanID deduplicates delayed original vs recovery backfill.
+	runA, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th1", TraceID: "tr1"})
+	sid := telemetry.DeterministicSpanID("tool:" + runA.ID + ":tool_step:k1")
+	_, _ = rec.Start(telemetry.SpanInput{RunID: runA.ID, TenantID: "t1", TraceID: "tr1", SpanID: sid, Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"work_key": "wk1"})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: runA.ID, TenantID: "t1", TraceID: "tr1", SpanID: sid, Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"work_key": "wk1"})
+	spansA, _ := st.ListSpans(ctx, runA.ID)
+	if len(spansA) != 1 {
+		t.Fatalf("expected deterministic span_id dedupe to keep 1 span, got %d", len(spansA))
+	}
+
+	// 2. P1-B: When EventLLMCallCompleted commit fails after gateway HTTP 200 (even with cancelled ctx),
+	// GatewayClient still records the incurred usage span; second attempt records its own distinct span.
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"PLAN_OK"}}],"usage":{"prompt_tokens":320,"completion_tokens":110}}`)),
+		}, nil
+	})
+
+	runB, _, _ := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th2", TraceID: "tr2", TaskType: "ticket_agent",
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+	})
+	acqB1, _ := st.AcquireOrTakeoverLease(ctx, "w-b1", 10*time.Second, "ticket_agent")
+	for acqB1.Run.ID != runB.ID {
+		acqB1, _ = st.AcquireOrTakeoverLease(ctx, "w-b1", 10*time.Second, "ticket_agent")
+	}
+	failOnceSt := &failOnEventTypeStore{RunStore: st, failEventType: domain.EventLLMCallCompleted}
+	gwClient := &llm.GatewayClient{
+		BaseURL: "http://gateway.local", PricingTable: llm.DefaultPricingTable(),
+		HTTPClient: &http.Client{Transport: rt},
+		Store:      failOnceSt, Recorder: telemetry.NewRecorder(st, newFakeClock().Now), LeaseTTL: 10 * time.Second,
+	}
+	if _, err := gwClient.ChatCompletions(ctx, llm.ChatRequest{
+		RunID: runB.ID, TenantID: "t1", TraceID: "tr2", WorkerID: "w-b1", FencingToken: acqB1.FencingToken,
+		StepName: "plan_step", ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+		Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}},
+	}); err == nil {
+		t.Fatal("expected injected llm_call_completed commit error")
+	}
+	if _, err := gwClient.ChatCompletions(ctx, llm.ChatRequest{
+		RunID: runB.ID, TenantID: "t1", TraceID: "tr2", WorkerID: "w-b1", FencingToken: acqB1.FencingToken,
+		StepName: "plan_step", ModelID: "gpt-4.1-mini", PromptVersion: "v1", PricingVersion: "2026-12",
+		Messages: []llm.ChatMessage{{Role: "user", Content: "hi"}},
+	}); err != nil {
+		t.Fatalf("second attempt failed: %v", err)
+	}
+	diffB, diffErr := store.ComputeRunDiffFromStore(ctx, st, runB.ID, runB.ID)
+	if diffErr != nil {
+		t.Fatalf("ComputeRunDiffFromStore failed: %v", diffErr)
+	}
+	if diffB.EffectiveTotal.CostMicros != 608 || diffB.EffectiveTotal.InputTokens != 640 || diffB.EffectiveTotal.OutputTokens != 220 {
+		t.Fatalf("expected 2x HTTP 200 calls (608 micros, 640/220 tokens), got %+v", diffB.EffectiveTotal)
+	}
+
+	// 3. P2: Middle child with local tool_call_started/completed STILL gets 409 when grandparent is ambiguous!
+	ambG, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th3", TraceID: "tr3", TaskType: "demo_echo"})
+	acqG, _ := st.AcquireOrTakeoverLease(ctx, "w-g", 10*time.Second, "demo_echo")
+	for acqG.Run.ID != ambG.ID {
+		acqG, _ = st.AcquireOrTakeoverLease(ctx, "w-g", 10*time.Second, "demo_echo")
+	}
+	ckG, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambG.ID, WorkerID: "w-g", FencingToken: acqG.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+	})
+	midC, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: ambG.ID, CheckpointID: ckG.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	acqMid, _ := st.AcquireOrTakeoverLease(ctx, "w-mid", 10*time.Second, "demo_echo")
+	for acqMid.Run.ID != midC.ID {
+		acqMid, _ = st.AcquireOrTakeoverLease(ctx, "w-mid", 10*time.Second, "demo_echo")
+	}
+	ckMid, _ := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: midC.ID, WorkerID: "w-mid", FencingToken: acqMid.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{}`)},
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "k-mid"},
+		},
+	})
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: ambG.ID, WorkerID: "w-g", FencingToken: acqG.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "k-G1"},
+			{EventType: domain.EventToolCallStarted, StepName: "tool_step", IdempotencyKey: "k-G2"},
+		},
+	})
+	if _, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: midC.ID, CheckpointID: ckMid.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	}); !errors.Is(err, domain.ErrAmbiguousToolKey) {
+		t.Fatalf("expected middle child with local started key on ambiguous grandparent to return ErrAmbiguousToolKey, got %v", err)
+	}
+
+	// 4. P2: Two plan_step completions vs 1 ok plan_step span + 1 ok synth span must report incomplete_spans!
+	stC := memory.New(newFakeClock().Now)
+	recC := telemetry.NewRecorder(stC, newFakeClock().Now)
+	runC, _, _ := stC.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th4", TraceID: "tr4", TaskType: "demo_echo"})
+	acqC, _ := stC.AcquireOrTakeoverLease(ctx, "w-c", 10*time.Second, "demo_echo")
+	_, _ = stC.CommitTransaction(ctx, store.CommitRequest{
+		RunID: runC.ID, WorkerID: "w-c", FencingToken: acqC.FencingToken,
+		Events: []store.NewEvent{
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"content":"p1"}`)},
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"content":"p2"}`)},
+		},
+	})
+	_, _ = recC.Start(telemetry.SpanInput{RunID: runC.ID, TenantID: "t1", TraceID: "tr4", Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, nil)
+	_, _ = recC.Start(telemetry.SpanInput{RunID: runC.ID, TenantID: "t1", TraceID: "tr4", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, nil)
+	spansC, _ := stC.ListSpans(ctx, runC.ID)
+	_, incC, _ := store.ComputeExportLineageChain(ctx, stC, runC, spansC)
+	if !incC {
+		t.Fatal("expected 2 plan_step completed events vs 1 plan_step ok span to report incomplete_spans=true")
+	}
+
+	// 5. P2: dev_headers b64utf8 decoding for non-ASCII tenant/subject.
+	reqHdr := httptest.NewRequest(http.MethodGet, "/v1/runs", nil)
+	reqHdr.Header.Set("X-Tenant-ID", "b64utf8:56ef5oi3LUE")
+	reqHdr.Header.Set("X-Role", "admin")
+	reqHdr.Header.Set("X-Subject", "b64utf8:5bCP5piO")
+	princ, pErr := auth.ParsePrincipal(reqHdr)
+	if pErr != nil || princ.TenantID != "租户-A" || princ.Subject != "小明" {
+		t.Fatalf("expected UTF-8 header decoding, got %+v err=%v", princ, pErr)
+	}
+}

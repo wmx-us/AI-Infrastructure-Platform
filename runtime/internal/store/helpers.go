@@ -309,9 +309,27 @@ func decodeObjectUseNumber(raw json.RawMessage) (map[string]any, error) {
 	return m, nil
 }
 
+func hasAmbiguousToolKeyFlag(run domain.Run) bool {
+	if len(run.ForkOverrides) == 0 {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(run.ForkOverrides, &m); err != nil {
+		return false
+	}
+	v, _ := m["_ambiguous_tool_keys"].(bool)
+	return v
+}
+
 // ResolveEffectiveToolKey resolves the unambiguous operation key for stepName on run,
-// prioritizing confirmed completions and refusing to swallow store errors or ambiguous intents.
+// prioritizing confirmed completions and refusing to swallow store errors or ambiguous intents
+// anywhere along a continue_same_operation lineage chain.
 func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, stepName string) (string, error) {
+	if hasAmbiguousToolKeyFlag(run) {
+		return "", fmt.Errorf("%w: run %s inherits ambiguous tool keys", domain.ErrAmbiguousToolKey, run.ID)
+	}
+	ownKey := ""
+	ownFound := false
 	if st != nil && run.ID != "" {
 		ownEvs, err := st.ListEvents(ctx, run.ID)
 		if err != nil {
@@ -320,12 +338,18 @@ func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, s
 		if key, found, kErr := resolveStepKeyFromEvents(run.ID, ownEvs, stepName); kErr != nil {
 			return "", kErr
 		} else if found {
-			return key, nil
+			ownKey = key
+			ownFound = true
 		}
 	}
 	if run.ForkSideEffectMode != domain.ForkSideEffectContinueSameOperation || run.ParentRunID == "" {
+		if ownFound {
+			return ownKey, nil
+		}
 		return fmt.Sprintf("%s:%s", run.ID, stepName), nil
 	}
+	ancKey := ""
+	ancFound := false
 	if st != nil {
 		cur := run
 		visited := map[string]bool{cur.ID: true}
@@ -335,20 +359,33 @@ func ResolveEffectiveToolKey(ctx context.Context, st RunStore, run domain.Run, s
 			if err != nil {
 				return "", fmt.Errorf("load ancestor run %s: %w", cur.ParentRunID, err)
 			}
+			if hasAmbiguousToolKeyFlag(parent) {
+				return "", fmt.Errorf("%w: ancestor run %s has ambiguous tool keys", domain.ErrAmbiguousToolKey, parent.ID)
+			}
 			parentEvs, err := st.ListEvents(ctx, parent.ID)
 			if err != nil {
 				return "", fmt.Errorf("list ancestor events %s: %w", parent.ID, err)
 			}
 			if key, found, kErr := resolveStepKeyFromEvents(parent.ID, parentEvs, stepName); kErr != nil {
 				return "", kErr
-			} else if found {
-				return key, nil
+			} else if found && !ancFound {
+				ancKey = key
+				ancFound = true
 			}
 			if parent.ParentRunID == "" || parent.ForkSideEffectMode == domain.ForkSideEffectNewOperation {
-				return fmt.Sprintf("%s:%s", parent.ID, stepName), nil
+				if !ancFound && !ownFound {
+					return fmt.Sprintf("%s:%s", parent.ID, stepName), nil
+				}
+				break
 			}
 			cur = parent
 		}
+	}
+	if ownFound {
+		return ownKey, nil
+	}
+	if ancFound {
+		return ancKey, nil
 	}
 	if key := ResolveToolIdempotencyKey(run, stepName); key != "" {
 		return key, nil
@@ -512,10 +549,13 @@ func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
 		}
 
 		llmCompTotal := 0
-		llmCompSteps := make(map[string]struct{})
+		llmCompStepCounts := make(map[string]int)
+		var llmRequiredWorkKeys []string
+		var llmRequiredSpanIDs []string
 		hasOwnToolStart := false
 		hasOwnToolComp := false
-		toolCompSteps := make(map[string]struct{})
+		toolCompTotal := 0
+		toolCompStepCounts := make(map[string]int)
 
 		for _, ev := range hop.Events {
 			if !isLeaf && !isEventReusedByChild(ev, childCkpt) {
@@ -525,20 +565,31 @@ func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
 			case domain.EventLLMCallCompleted:
 				llmCompTotal++
 				if ev.StepName != "" {
-					llmCompSteps[ev.StepName] = struct{}{}
+					llmCompStepCounts[ev.StepName]++
+				}
+				if obj, decErr := decodeObjectUseNumber(ev.Payload); decErr == nil {
+					if wk, ok := obj["work_key"].(string); ok && wk != "" {
+						llmRequiredWorkKeys = append(llmRequiredWorkKeys, wk)
+					}
+					if sid, ok := obj["span_id"].(string); ok && sid != "" {
+						llmRequiredSpanIDs = append(llmRequiredSpanIDs, sid)
+					}
 				}
 			case domain.EventToolCallStarted:
 				hasOwnToolStart = true
 			case domain.EventToolCallCompleted:
 				hasOwnToolComp = true
+				toolCompTotal++
 				if ev.StepName != "" {
-					toolCompSteps[ev.StepName] = struct{}{}
+					toolCompStepCounts[ev.StepName]++
 				}
 			}
 		}
 
 		okLLMTotal := 0
 		okLLMStepCounts := make(map[string]int)
+		okLLMWorkKeys := make(map[string]bool)
+		okLLMSpanIDs := make(map[string]bool)
 		okToolTotal := 0
 		okToolStepCounts := make(map[string]int)
 		for _, sp := range hop.Spans {
@@ -551,6 +602,14 @@ func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
 				if sp.StepName != "" {
 					okLLMStepCounts[sp.StepName]++
 				}
+				if sp.SpanID != "" {
+					okLLMSpanIDs[sp.SpanID] = true
+				}
+				if attrs, decErr := decodeObjectUseNumber(sp.Attributes); decErr == nil {
+					if wk, ok := attrs["work_key"].(string); ok && wk != "" {
+						okLLMWorkKeys[wk] = true
+					}
+				}
 			case domain.SpanKindTool:
 				okToolTotal++
 				if sp.StepName != "" {
@@ -562,17 +621,27 @@ func hasMissingSpanForCompletedSteps(chain []lineageHop) bool {
 		if llmCompTotal > okLLMTotal {
 			return true
 		}
-		for step := range llmCompSteps {
-			if okLLMStepCounts[step] == 0 {
+		for step, cnt := range llmCompStepCounts {
+			if okLLMStepCounts[step] < cnt {
+				return true
+			}
+		}
+		for _, wk := range llmRequiredWorkKeys {
+			if !okLLMWorkKeys[wk] {
+				return true
+			}
+		}
+		for _, sid := range llmRequiredSpanIDs {
+			if !okLLMSpanIDs[sid] {
 				return true
 			}
 		}
 		if hasOwnToolStart && hasOwnToolComp {
-			if okToolTotal == 0 {
+			if okToolTotal < toolCompTotal || okToolTotal == 0 {
 				return true
 			}
-			for step := range toolCompSteps {
-				if okToolStepCounts[step] == 0 {
+			for step, cnt := range toolCompStepCounts {
+				if okToolStepCounts[step] < cnt {
 					return true
 				}
 			}

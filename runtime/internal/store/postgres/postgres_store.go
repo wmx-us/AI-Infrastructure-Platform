@@ -804,6 +804,7 @@ func (s *Store) RecordSpan(ctx context.Context, span domain.Span) error {
 			$14, $15, $16, NULLIF($17, ''), $18::jsonb,
 			$19, $20, $21
 		)
+		ON CONFLICT (run_id, span_id) DO NOTHING
 	`, span.RunID, span.TenantID, span.TraceID, span.SpanID, span.ParentSpanID, span.Name, string(span.SpanKind),
 		span.StepName, string(span.Status), span.GenAISystem, span.ModelID, span.PromptVersion, span.PricingVersion,
 		span.InputTokens, span.OutputTokens, span.CostMicros, safeErr, string(attrs),

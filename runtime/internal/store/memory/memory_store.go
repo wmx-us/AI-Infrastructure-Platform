@@ -583,6 +583,13 @@ func (s *Store) RecordSpan(_ context.Context, span domain.Span) error {
 	if _, ok := s.runs[span.RunID]; !ok {
 		return domain.ErrNotFound
 	}
+	if span.SpanID != "" {
+		for _, existing := range s.spans[span.RunID] {
+			if existing.SpanID == span.SpanID {
+				return nil
+			}
+		}
+	}
 	if span.ID == "" {
 		span.ID = s.nextID("span")
 	}
