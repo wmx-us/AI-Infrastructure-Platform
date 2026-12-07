@@ -17,3 +17,41 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: ai_infra_litellm
+    profiles: ["oss"]
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "${LITELLM_PORT:-4000}:4000"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-sk-placeholder}
+      LITELLM_MASTER_KEY: ${LLM_GATEWAY_API_KEY:-sk-litellm-dev}
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    container_name: ai_infra_qdrant
+    profiles: ["oss"]
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+
+  openfga:
+    image: openfga/openfga:v1.8.0
+    container_name: ai_infra_openfga
+    profiles: ["oss"]
+    command: ["run"]
+    ports:
+      - "${OPENFGA_PORT:-8081}:8080"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: ai_infra_otel_collector
+    profiles: ["oss"]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    ports:
+      - "${OTLP_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
