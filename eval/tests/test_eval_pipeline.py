@@ -21,15 +21,47 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
     for k, v in case.exact_int_checks.items():
         out[k] = v
 
-    events = [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": f"k-{case.case_id}"}]
-    if case.category == "approval_workflow":
+    key = f"k-{case.case_id}"
+    events = [
+        {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
+        {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key},
+    ]
+    parent_run_id = None
+    fork_ckpt_id = None
+
+    if case.category == "rate_limit_recovery" and any(k in case.input_data for k in ("simulate_429", "simulate_5xx", "retry_after_s")):
+        events = [{"EventType": "llm_call_retrying", "StepName": "plan_step"}, *events]
+    elif case.category == "reconciliation":
+        tool_kind = str(case.input_data.get("tool", ""))
+        if case.expected_status == "completed":
+            events = [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key}]
+            if tool_kind == "queryable_delayed_receipt":
+                events.append({"EventType": "tool_call_reconciling", "StepName": "tool_step", "IdempotencyKey": key})
+            events.append({"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": key})
+        elif case.expected_status == "needs_reconciliation":
+            events = [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
+                {"EventType": "run_needs_reconciliation", "StepName": "tool_step"},
+            ]
+        elif case.expected_status == "failed":
+            events = [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": key},
+                {"EventType": "tool_call_failed", "StepName": "tool_step", "IdempotencyKey": key},
+                {"EventType": "run_failed", "StepName": ""},
+            ]
+    elif case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
+        parent_run_id = f"parent-{case.case_id}"
+        fork_ckpt_id = f"ckpt-{case.case_id}"
+    elif case.expected_status == "failed":
+        events = [{"EventType": "run_failed", "StepName": "", "Payload": {"error": "Bearer [REDACTED]"}}]
+    elif case.category == "approval_workflow":
         decision = "rejected" if case.expected_status == "cancelled" else "approved"
         out["approval_decision"] = decision
-        events = [
+        approval_evs = [
             {"EventType": "approval_requested", "StepName": "approval_gate", "Payload": {"approver_role": "admin"}},
             {"EventType": "approval_resolved", "StepName": "", "Payload": {"decision": decision}},
-            *events,
         ]
+        events = approval_evs if decision == "rejected" else [*approval_evs, *events]
 
     if fail_output:
         out.pop(case.required_keys[0], None) if case.required_keys else None
@@ -48,6 +80,8 @@ def _make_sample_for_case(case, *, model_id="gpt-4.1-mini", prompt_ver="v1", cos
         output=out,
         events=events,
         spans=[{"SpanKind": "llm", "DurationMs": dur, "InputTokens": 200, "OutputTokens": 100, "CostMicros": cost}],
+        parent_run_id=parent_run_id,
+        forked_from_checkpoint_id=fork_ckpt_id,
     )
 
 
@@ -297,7 +331,8 @@ class EvalPipelineTests(unittest.TestCase):
         empty_ev.spans = []
         ok, failures = evaluate_deterministic(c0, empty_ev)
         self.assertFalse(ok)
-        self.assertIn("missing execution event evidence", " | ".join(failures))
+        if "missing execution event evidence" not in " | ".join(failures):
+            self.fail(f"expected missing execution event evidence, got {failures}")
 
         # 2. Approval workflow with rejected decision / missing approval events fails even if status=='completed'.
         bad_appr = _make_sample_for_case(c0)
@@ -353,7 +388,10 @@ class EvalPipelineTests(unittest.TestCase):
                 "ForkedFromCheckpointID": "ckpt-A-tool",
                 "OutputPayload": {"ticket_id": "T-1", "order_id": 9007199254740993},
             },
-            "events": [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"}],
+            "events": [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+            ],
             "spans": [
                 {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
                 {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216, "Attributes": {"cost_status": "priced"}},
@@ -374,7 +412,10 @@ class EvalPipelineTests(unittest.TestCase):
                 "ForkedFromCheckpointID": "ckpt-B-tool",
                 "OutputPayload": {"ticket_id": "T-1", "order_id": 9007199254740993},
             },
-            "events": [{"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"}],
+            "events": [
+                {"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+                {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-1"},
+            ],
             "spans": [
                 {"SpanKind": "tool", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 50},
                 {"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 216, "Attributes": {"cost_status": "unknown_pricing"}},
@@ -388,6 +429,95 @@ class EvalPipelineTests(unittest.TestCase):
         self.assertEqual(rep.effective_total_cost_micros, 570)
         self.assertEqual(rep.effective_total_tokens, 700)
         self.assertEqual(rep.pricing_status, "partial_unknown_pricing")
+
+    def test_adr0012_anti_fake_gates_and_causal_approval_rejection(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        # 1. Skeleton events (run_queued + root 'run' span) fail across all 35 cases.
+        skeletons = []
+        for c in cases:
+            s = _make_sample_for_case(c)
+            s.events = [{"EventType": "run_queued", "StepName": ""}]
+            s.spans = [{"SpanKind": "run", "DurationMs": 10, "InputTokens": 0, "OutputTokens": 0, "CostMicros": 0}]
+            skeletons.append(s)
+        rep = run_comparison(version, cases, skeletons, [_make_sample_for_case(c) for c in cases])
+        self.assertEqual(rep.base_metrics.passed_cases, 0)
+
+        # 2. Rejected approval_workflow with post-reject tool_call_completed must fail.
+        c_reject = next(c for c in cases if c.case_id == "case-019")
+        bad_reject = _make_sample_for_case(c_reject)
+        bad_reject.events.append({"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k-post"})
+        ok, failures = evaluate_deterministic(c_reject, bad_reject)
+        self.assertFalse(ok)
+        self.assertIn("rejected approval_workflow", " | ".join(failures))
+
+        # 3. Category-specific missing evidence catches fake completions.
+        c_retry = next(c for c in cases if c.case_id == "case-008")
+        bad_retry = _make_sample_for_case(c_retry)
+        bad_retry.events = [e for e in bad_retry.events if e["EventType"] != "llm_call_retrying"]
+        ok, failures = evaluate_deterministic(c_retry, bad_retry)
+        self.assertFalse(ok)
+        self.assertIn("retry evidence", " | ".join(failures))
+
+        c_recon_ok = next(c for c in cases if c.case_id == "case-023")
+        bad_recon_ok = _make_sample_for_case(c_recon_ok)
+        bad_recon_ok.events = [e for e in bad_recon_ok.events if e["EventType"] != "tool_call_reconciling"]
+        ok, failures = evaluate_deterministic(c_recon_ok, bad_recon_ok)
+        self.assertFalse(ok)
+        self.assertIn("tool_call_reconciling", " | ".join(failures))
+
+        c_recon = next(c for c in cases if c.case_id == "case-024")
+        bad_recon = _make_sample_for_case(c_recon)
+        bad_recon.events = [e for e in bad_recon.events if e["EventType"] != "run_needs_reconciliation"]
+        ok, failures = evaluate_deterministic(c_recon, bad_recon)
+        self.assertFalse(ok)
+        self.assertIn("run_needs_reconciliation", " | ".join(failures))
+
+        c_fork = next(c for c in cases if c.case_id == "case-032")
+        bad_fork = _make_sample_for_case(c_fork)
+        bad_fork.parent_run_id = None
+        ok, failures = evaluate_deterministic(c_fork, bad_fork)
+        self.assertFalse(ok)
+        self.assertIn("fork verification case missing", " | ".join(failures))
+
+    def test_adr0012_cross_boundary_siblings_mixed_pricing_and_ancestor_unknown(self):
+        version, cases = load_dataset(ROOT / "dataset" / "business_cases.json")
+        c0 = cases[0]
+        # Base forked at plan_step (ancestor=150/200), Cmp forked at child tool_step (ancestor=304/430).
+        base_sib = _make_sample_for_case(c0, cost=420, dur=200)
+        base_sib.run_id = "sib-plan"
+        base_sib.parent_run_id = "run-A"
+        base_sib.forked_from_checkpoint_id = "ckpt-plan"
+        base_sib.spans = [{"SpanKind": "llm", "DurationMs": 40, "InputTokens": 350, "OutputTokens": 150, "CostMicros": 420}]
+        base_sib.ancestor_prefix_duration_ms = 15
+        base_sib.ancestor_prefix_input_tokens = 140
+        base_sib.ancestor_prefix_output_tokens = 60
+        base_sib.ancestor_prefix_cost_micros = 150
+
+        cmp_sib = _make_sample_for_case(c0, cost=266, dur=200)
+        cmp_sib.run_id = "sib-tool"
+        cmp_sib.parent_run_id = "run-A"
+        cmp_sib.forked_from_checkpoint_id = "ckpt-tool"
+        cmp_sib.spans = [{"SpanKind": "llm", "DurationMs": 20, "InputTokens": 180, "OutputTokens": 90, "CostMicros": 266}]
+        cmp_sib.ancestor_prefix_duration_ms = 25
+        cmp_sib.ancestor_prefix_input_tokens = 320
+        cmp_sib.ancestor_prefix_output_tokens = 110
+        cmp_sib.ancestor_prefix_cost_micros = 304
+        cmp_sib.ancestor_unknown_pricing_spans = 1
+
+        rep = run_comparison(version, [c0], [base_sib], [cmp_sib], comparison_mode="fork_aligned")
+        self.assertEqual(rep.delta_total_cost_micros, 0)
+        self.assertEqual(rep.delta_total_tokens, 0)
+        self.assertEqual(rep.effective_total_cost_micros, 570)
+        self.assertEqual(rep.effective_total_tokens, 700)
+        self.assertEqual(rep.pricing_status, "partial_unknown_pricing")
+
+        # Mixed pricing_version within one batch must fail loudly.
+        c1 = cases[1]
+        s0 = _make_sample_for_case(c0)
+        s1 = _make_sample_for_case(c1)
+        s1.pricing_version = "2026-11"
+        with self.assertRaises(ValueError):
+            run_comparison(version, [c0, c1], [s0, s1], [_make_sample_for_case(c0), _make_sample_for_case(c1)])
 
 
 if __name__ == "__main__":

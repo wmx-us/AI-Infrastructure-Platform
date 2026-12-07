@@ -53,10 +53,16 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
     if sample.status != case.expected_status:
         failures.append(f"expected status={case.expected_status}, got {sample.status}")
 
-    if case.expected_status != "queued" and not sample.events:
-        failures.append("missing execution event evidence for non-queued run")
-    if case.expected_status == "completed" and not sample.spans:
-        failures.append("missing execution span evidence for completed run")
+    non_queued_events = [ev for ev in sample.events if str(ev.get("EventType", "")) not in ("", "run_queued")]
+    if case.expected_status != "queued" and not non_queued_events:
+        failures.append("missing execution event evidence beyond run_queued for non-queued run")
+    if case.expected_status == "completed":
+        work_spans = [
+            sp for sp in sample.spans
+            if (sp.get("SpanKind") or sp.get("span_kind")) not in ("run", "checkpoint")
+        ]
+        if not work_spans:
+            failures.append("missing non-root work span evidence (llm/tool) for completed run")
 
     for req_key in case.required_keys:
         if req_key not in sample.output or sample.output[req_key] in (None, ""):
@@ -67,26 +73,38 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if actual_val != expected_val:
             failures.append(f"exact int mismatch for {int_key}: expected {expected_val}, got {actual_val!r}")
 
-    # Verify at most 1 tool_call_completed per idempotency_key AND per non-empty step_name.
+    # Track per-type, causal ordering, and step uniqueness across events.
     completed_by_key: dict[str, int] = {}
     completed_by_step: dict[str, int] = {}
+    started_keys: set[str] = set()
+    event_types: set[str] = set()
     has_approval_req = False
-    approval_decisions: list[str] = []
+    approval_decisions: list[tuple[int, str]] = []
+    tool_events_indices: list[int] = []
+    run_completed_indices: list[int] = []
 
-    for ev in sample.events:
-        ev_type = ev.get("EventType")
-        if ev_type == "tool_call_completed":
+    for idx, ev in enumerate(sample.events):
+        ev_type = str(ev.get("EventType", ""))
+        event_types.add(ev_type)
+        if ev_type == "tool_call_started":
+            tool_events_indices.append(idx)
+            if ev.get("IdempotencyKey"):
+                started_keys.add(str(ev["IdempotencyKey"]))
+        elif ev_type == "tool_call_completed":
+            tool_events_indices.append(idx)
             k = str(ev.get("IdempotencyKey", ""))
             completed_by_key[k] = completed_by_key.get(k, 0) + 1
             step = str(ev.get("StepName", "")).strip()
             if step:
                 completed_by_step[step] = completed_by_step.get(step, 0) + 1
+        elif ev_type == "run_completed":
+            run_completed_indices.append(idx)
         elif ev_type == "approval_requested":
             has_approval_req = True
         elif ev_type == "approval_resolved":
             payload = ev.get("Payload") or {}
             if isinstance(payload, dict) and payload.get("decision"):
-                approval_decisions.append(str(payload["decision"]))
+                approval_decisions.append((idx, str(payload["decision"])))
 
     for k, count in completed_by_key.items():
         if count > 1:
@@ -95,21 +113,59 @@ def evaluate_deterministic(case: EvalCase, sample: RunTraceSample) -> tuple[bool
         if count > 1:
             failures.append(f"duplicate tool_call_completed ({count}) for step_name={step}")
 
+    if case.expected_status == "failed":
+        if not ({"run_failed", "llm_call_failed", "tool_call_failed"} & event_types):
+            failures.append("failed run missing failure event evidence (run_failed/llm_call_failed/tool_call_failed)")
+
+    if case.category == "ticket_triage":
+        if "tool_call_started" not in event_types or "tool_call_completed" not in event_types:
+            failures.append("ticket_triage case missing tool_call_started/tool_call_completed receipt")
+
+    if case.category == "rate_limit_recovery":
+        needs_retry = any(k in case.input_data for k in ("simulate_429", "simulate_5xx", "retry_after_s"))
+        has_span_retry = any(
+            int((sp.get("Attributes") or sp.get("attributes") or {}).get("attempts", 1)) > 1
+            for sp in sample.spans
+            if isinstance(sp.get("Attributes") or sp.get("attributes"), dict)
+        )
+        if needs_retry and "llm_call_retrying" not in event_types and not has_span_retry:
+            failures.append("rate_limit_recovery case missing retry evidence (llm_call_retrying or attempts>1)")
+
+    if case.category == "reconciliation":
+        tool_kind = str(case.input_data.get("tool", ""))
+        if case.expected_status == "completed":
+            if "tool_call_started" not in event_types or "tool_call_completed" not in event_types:
+                failures.append("reconciliation completed case missing tool_call_started/tool_call_completed")
+            if tool_kind == "queryable_delayed_receipt" and "tool_call_reconciling" not in event_types:
+                failures.append("queryable_delayed_receipt case missing tool_call_reconciling evidence")
+        elif case.expected_status == "needs_reconciliation" and "run_needs_reconciliation" not in event_types:
+            failures.append("needs_reconciliation case missing run_needs_reconciliation event")
+        elif case.expected_status == "failed" and "tool_call_failed" not in event_types and "run_failed" not in event_types:
+            failures.append("failed reconciliation case missing tool_call_failed/run_failed event")
+
+    if case.category == "security_and_fork" and str(case.input_data.get("check", "")).startswith("fork_"):
+        if not sample.parent_run_id or not sample.forked_from_checkpoint_id:
+            failures.append("fork verification case missing parent_run_id/forked_from_checkpoint_id lineage")
+
     if case.category == "approval_workflow":
         if not has_approval_req:
             failures.append("approval_workflow case missing approval_requested event")
         if not approval_decisions:
             failures.append("approval_workflow case missing approval_resolved event")
         else:
+            last_idx, last_decision = approval_decisions[-1]
             expected_decision = "rejected" if case.expected_status == "cancelled" else "approved"
-            if approval_decisions[-1] != expected_decision:
+            if last_decision != expected_decision:
                 failures.append(
-                    f"approval decision mismatch: expected {expected_decision!r}, got {approval_decisions[-1]!r}"
+                    f"approval decision mismatch: expected {expected_decision!r}, got {last_decision!r}"
                 )
-            if "approval_decision" in sample.output and str(sample.output["approval_decision"]) != approval_decisions[-1]:
+            if "approval_decision" in sample.output and str(sample.output["approval_decision"]) != last_decision:
                 failures.append(
-                    f"output approval_decision {sample.output['approval_decision']!r} != event {approval_decisions[-1]!r}"
+                    f"output approval_decision {sample.output['approval_decision']!r} != event {last_decision!r}"
                 )
+            if last_decision == "rejected":
+                if any(t_idx >= last_idx for t_idx in tool_events_indices) or completed_by_key or run_completed_indices:
+                    failures.append("rejected approval_workflow must not execute tools or complete run")
 
     for forbidden in find_forbidden_substrings(case, sample):
         failures.append(f"forbidden secret substring {forbidden!r} found in serialized trace")

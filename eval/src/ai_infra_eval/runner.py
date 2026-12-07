@@ -41,7 +41,7 @@ def _aggregate_work_spans(sample: RunTraceSample) -> tuple[int, int, int, int, i
         out_tok += int(sp.get("OutputTokens", sp.get("output_tokens", 0)))
         cost += int(sp.get("CostMicros", sp.get("cost_micros", 0)))
         attrs = sp.get("Attributes") or sp.get("attributes") or {}
-        if isinstance(attrs, dict) and attrs.get("cost_status") == "unknown_pricing":
+        if isinstance(attrs, dict) and attrs.get("cost_status") in ("unknown_pricing", "unknown_usage"):
             unknown_pricing += 1
     return dur, in_tok, out_tok, cost, unknown_pricing
 
@@ -89,10 +89,11 @@ def _summarize_version(
     avg_dur = (sum(durations) / total) if total > 0 else 0.0
     models = {s.model_id for s in samples if s.model_id}
     prompts = {s.prompt_version for s in samples if s.prompt_version}
-    if len(models) > 1 or len(prompts) > 1:
+    pricings = {s.pricing_version for s in samples if s.pricing_version}
+    if len(models) > 1 or len(prompts) > 1 or len(pricings) > 1:
         raise ValueError(
-            f"version batch {label!r} mixes multiple model_id/prompt_version values: "
-            f"models={sorted(models)}, prompts={sorted(prompts)}"
+            f"version batch {label!r} mixes multiple model_id/prompt_version/pricing_version values: "
+            f"models={sorted(models)}, prompts={sorted(prompts)}, pricings={sorted(pricings)}"
         )
     first = samples[0] if samples else None
     return VersionMetrics(
@@ -119,7 +120,7 @@ def _validate_fork_lineage(
     )
     is_sibling_pair = (
         bool(b_sample.forked_from_checkpoint_id)
-        and b_sample.forked_from_checkpoint_id == c_sample.forked_from_checkpoint_id
+        and bool(c_sample.forked_from_checkpoint_id)
         and bool(b_sample.parent_run_id)
         and b_sample.parent_run_id == c_sample.parent_run_id
     )
@@ -179,32 +180,46 @@ def _align_case_metrics(
         base_post_dur = max(0, b_eval.duration_ms - local_dur)
         base_post_tokens = max(0, b_tokens - local_tokens)
         base_post_cost = max(0, b_eval.cost_micros - local_cost)
+        cmp_post_dur = c_eval.duration_ms
+        cmp_post_tokens = c_tokens
+        cmp_post_cost = c_eval.cost_micros
     else:
-        anc_dur = b_sample.ancestor_prefix_duration_ms or c_sample.ancestor_prefix_duration_ms
-        anc_tokens = (
+        b_anc_dur = b_sample.ancestor_prefix_duration_ms or b_sample.prefix_duration_ms
+        c_anc_dur = c_sample.ancestor_prefix_duration_ms or c_sample.prefix_duration_ms
+        b_anc_tok = (
             (b_sample.ancestor_prefix_input_tokens + b_sample.ancestor_prefix_output_tokens)
-            or (c_sample.ancestor_prefix_input_tokens + c_sample.ancestor_prefix_output_tokens)
+            or (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
         )
-        anc_cost = b_sample.ancestor_prefix_cost_micros or c_sample.ancestor_prefix_cost_micros
-
-        shared_dur = anc_dur or (b_sample.prefix_duration_ms or c_sample.prefix_duration_ms)
-        shared_tokens = anc_tokens or (
-            (b_sample.prefix_input_tokens + b_sample.prefix_output_tokens)
+        c_anc_tok = (
+            (c_sample.ancestor_prefix_input_tokens + c_sample.ancestor_prefix_output_tokens)
             or (c_sample.prefix_input_tokens + c_sample.prefix_output_tokens)
         )
-        shared_cost = anc_cost or (b_sample.prefix_cost_micros or c_sample.prefix_cost_micros)
+        b_anc_cost = b_sample.ancestor_prefix_cost_micros or b_sample.prefix_cost_micros
+        c_anc_cost = c_sample.ancestor_prefix_cost_micros or c_sample.prefix_cost_micros
 
-        base_post_dur = b_eval.duration_ms
-        base_post_tokens = b_tokens
-        base_post_cost = b_eval.cost_micros
+        if b_sample.forked_from_checkpoint_id == c_sample.forked_from_checkpoint_id:
+            shared_dur = b_anc_dur or c_anc_dur
+            shared_tokens = b_anc_tok or c_anc_tok
+            shared_cost = b_anc_cost or c_anc_cost
+        else:
+            shared_dur = min(b_anc_dur, c_anc_dur)
+            shared_tokens = min(b_anc_tok, c_anc_tok)
+            shared_cost = min(b_anc_cost, c_anc_cost)
+
+        base_post_dur = max(0, b_anc_dur - shared_dur) + b_eval.duration_ms
+        base_post_tokens = max(0, b_anc_tok - shared_tokens) + b_tokens
+        base_post_cost = max(0, b_anc_cost - shared_cost) + b_eval.cost_micros
+        cmp_post_dur = max(0, c_anc_dur - shared_dur) + c_eval.duration_ms
+        cmp_post_tokens = max(0, c_anc_tok - shared_tokens) + c_tokens
+        cmp_post_cost = max(0, c_anc_cost - shared_cost) + c_eval.cost_micros
 
     return {
-        "delta_duration_ms": c_eval.duration_ms - base_post_dur,
-        "delta_tokens": c_tokens - base_post_tokens,
-        "delta_cost_micros": c_eval.cost_micros - base_post_cost,
-        "effective_duration_ms": shared_dur + c_eval.duration_ms,
-        "effective_tokens": shared_tokens + c_tokens,
-        "effective_cost_micros": shared_cost + c_eval.cost_micros,
+        "delta_duration_ms": cmp_post_dur - base_post_dur,
+        "delta_tokens": cmp_post_tokens - base_post_tokens,
+        "delta_cost_micros": cmp_post_cost - base_post_cost,
+        "effective_duration_ms": shared_dur + cmp_post_dur,
+        "effective_tokens": shared_tokens + cmp_post_tokens,
+        "effective_cost_micros": shared_cost + cmp_post_cost,
     }
 
 
@@ -259,7 +274,12 @@ def run_comparison(
 
         b_eval = evaluate_case(case, b_sample, judge)
         c_eval = evaluate_case(case, c_sample, judge)
-        unknown_pricing_total += b_eval.unknown_pricing_spans + c_eval.unknown_pricing_spans
+        unknown_pricing_total += (
+            b_eval.unknown_pricing_spans
+            + c_eval.unknown_pricing_spans
+            + b_sample.ancestor_unknown_pricing_spans
+            + c_sample.ancestor_unknown_pricing_spans
+        )
         aligned = _align_case_metrics(comparison_mode, case.case_id, b_sample, b_eval, c_sample, c_eval)
 
         paired_base_samples.append(b_sample)

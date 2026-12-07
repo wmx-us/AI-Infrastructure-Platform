@@ -29,6 +29,7 @@ def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str =
             ancestor_prefix_input_tokens=int(anc.get("input_tokens", 0)),
             ancestor_prefix_output_tokens=int(anc.get("output_tokens", 0)),
             ancestor_prefix_cost_micros=int(anc.get("cost_micros", 0)),
+            ancestor_unknown_pricing_spans=int(anc.get("unknown_pricing_spans", 0)),
             checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
         )
 
@@ -54,6 +55,7 @@ def sample_from_record(item: dict, dataset_version: str, fallback_case_id: str =
         ancestor_prefix_input_tokens=int(item.get("ancestor_prefix_input_tokens", anc.get("input_tokens", 0))),
         ancestor_prefix_output_tokens=int(item.get("ancestor_prefix_output_tokens", anc.get("output_tokens", 0))),
         ancestor_prefix_cost_micros=int(item.get("ancestor_prefix_cost_micros", anc.get("cost_micros", 0))),
+        ancestor_unknown_pricing_spans=int(item.get("ancestor_unknown_pricing_spans", anc.get("unknown_pricing_spans", 0))),
         checkpoint_prefixes=item.get("checkpoint_prefixes") or {},
     )
 

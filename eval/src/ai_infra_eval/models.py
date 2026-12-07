@@ -37,6 +37,7 @@ class RunTraceSample:
     ancestor_prefix_input_tokens: int = 0
     ancestor_prefix_output_tokens: int = 0
     ancestor_prefix_cost_micros: int = 0
+    ancestor_unknown_pricing_spans: int = 0
     checkpoint_prefixes: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
