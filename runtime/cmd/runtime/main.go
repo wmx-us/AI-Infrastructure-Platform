@@ -28,6 +28,7 @@ import (
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/llm"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/migrate"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/rag"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/recovery"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
@@ -153,6 +154,48 @@ func runEnqueue(ctx context.Context, db *sql.DB, args []string) {
 	fmt.Println(string(out))
 }
 
+type runtimeOptions struct {
+	Prefix       string
+	Concurrency  int
+	LeaseTTL     time.Duration
+	TaskTypes    []string
+	GatewayURL   string
+	PricingFile  string
+	ToolEndpoint string
+	ToolProtocol string
+	OTLPEndpoint string
+	RAGService   *rag.Service
+}
+
+func buildRuntimeRAG(db *sql.DB) *rag.Service {
+	if db == nil {
+		return nil
+	}
+	sqlSt := rag.NewSQLStore(db)
+	var opts []rag.ServiceOption
+	if qURL := strings.TrimSpace(os.Getenv("QDRANT_URL")); qURL != "" {
+		col := strings.TrimSpace(os.Getenv("QDRANT_COLLECTION"))
+		if col == "" {
+			col = "ai_infra_kb"
+		}
+		opts = append(opts, rag.WithQdrant(&rag.QdrantClient{
+			BaseURL:    qURL,
+			Collection: col,
+			APIKey:     strings.TrimSpace(os.Getenv("QDRANT_API_KEY")),
+		}))
+	}
+	if fgaURL := strings.TrimSpace(os.Getenv("OPENFGA_URL")); fgaURL != "" {
+		if storeID := strings.TrimSpace(os.Getenv("OPENFGA_STORE_ID")); storeID != "" {
+			opts = append(opts, rag.WithAuthorizer(&rag.OpenFGAAuthorizer{
+				BaseURL:  fgaURL,
+				StoreID:  storeID,
+				Fallback: sqlSt,
+			}))
+		}
+	}
+	return rag.NewService(sqlSt, opts...)
+}
+
 func newRuntimePool(
 	st store.RunStore,
 	prefix string,
@@ -161,23 +204,67 @@ func newRuntimePool(
 	taskTypes []string,
 	gatewayURL string,
 ) *worker.Pool {
-	exec := recovery.NewExecutor(st, recovery.Config{LeaseTTL: leaseTTL})
+	pool, _ := newRuntimePoolWithOptions(st, runtimeOptions{
+		Prefix:       prefix,
+		Concurrency:  concurrency,
+		LeaseTTL:     leaseTTL,
+		TaskTypes:    taskTypes,
+		GatewayURL:   gatewayURL,
+		PricingFile:  os.Getenv("LLM_PRICING_FILE"),
+		ToolEndpoint: os.Getenv("TOOL_ENDPOINT"),
+		ToolProtocol: os.Getenv("TOOL_PROTOCOL"),
+		OTLPEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
+	})
+	return pool
+}
+
+func newRuntimePoolWithOptions(st store.RunStore, opts runtimeOptions) (*worker.Pool, telemetry.SpanExporter) {
+	exec := recovery.NewExecutor(st, recovery.Config{LeaseTTL: opts.LeaseTTL})
 	rec := telemetry.NewRecorder(st, nil)
-	driver := &cliEchoDriver{}
+	var otlpExp telemetry.SpanExporter
+	if ep := strings.TrimSpace(opts.OTLPEndpoint); ep != "" {
+		exp := telemetry.NewOTLPExporter(telemetry.OTLPConfig{
+			Endpoint:    ep,
+			ServiceName: "ai-infra-runtime",
+			Headers:     telemetry.ParseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
+		})
+		rec.SetExporter(exp)
+		otlpExp = exp
+	}
+
+	var driver recovery.ToolDriver = &cliEchoDriver{}
+	if ep := strings.TrimSpace(opts.ToolEndpoint); ep != "" {
+		proto := recovery.ToolProtocol(strings.TrimSpace(opts.ToolProtocol))
+		if proto == "" {
+			proto = recovery.ToolProtocolREST
+		}
+		driver = recovery.NewHTTPMCPToolDriver(recovery.HTTPMCPConfig{
+			Endpoint: ep,
+			Protocol: proto,
+			APIKey:   os.Getenv("TOOL_API_KEY"),
+		})
+	}
+
+	pricingTable, pErr := llm.LoadPricingTable(opts.PricingFile)
+	if pErr != nil {
+		log.Printf("warning: failed to load custom pricing table (%v); falling back to defaults", pErr)
+		pricingTable = llm.DefaultPricingTable()
+	}
+
 	var gw *llm.GatewayClient
-	if gatewayURL != "" {
+	if opts.GatewayURL != "" {
 		gw = &llm.GatewayClient{
-			BaseURL:      strings.TrimRight(gatewayURL, "/"),
+			BaseURL:      strings.TrimRight(opts.GatewayURL, "/"),
 			APIKey:       os.Getenv("LLM_GATEWAY_API_KEY"),
-			PricingTable: llm.DefaultPricingTable(),
+			PricingTable: pricingTable,
 			Policy:       retry.DefaultPolicy(),
 			Store:        st,
 			Recorder:     rec,
-			LeaseTTL:     leaseTTL,
+			LeaseTTL:     opts.LeaseTTL,
 		}
 	}
 
-	return worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
+	pool := worker.NewPool(st, func(execCtx context.Context, workerID string, acq *store.LeaseAcquisition, s store.RunStore) error {
 		if !supportedTaskTypes[acq.Run.TaskType] {
 			return fmt.Errorf("no handler registered for task_type %q", acq.Run.TaskType)
 		}
@@ -234,7 +321,7 @@ func newRuntimePool(
 				return err
 			}
 
-			resp, err := runPlanStep(execCtx, s, rec, gw, rootSpan.SpanID(), workerID, acq)
+			resp, err := runPlanStep(execCtx, s, rec, gw, opts.RAGService, rootSpan.SpanID(), workerID, acq)
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
 				return err
@@ -423,13 +510,14 @@ func newRuntimePool(
 		_, _ = rootSpan.Finish(execCtx, 0, 0, 0, commitErr, nil)
 		return commitErr
 	}, worker.Config{
-		WorkerPrefix:  prefix,
-		Concurrency:   concurrency,
-		LeaseTTL:      leaseTTL,
-		RenewInterval: leaseTTL / 3,
+		WorkerPrefix:  opts.Prefix,
+		Concurrency:   opts.Concurrency,
+		LeaseTTL:      opts.LeaseTTL,
+		RenewInterval: opts.LeaseTTL / 3,
 		PollInterval:  200 * time.Millisecond,
-		TaskTypes:     taskTypes,
+		TaskTypes:     opts.TaskTypes,
 	})
+	return pool, otlpExp
 }
 
 func runPlanStep(
@@ -437,10 +525,40 @@ func runPlanStep(
 	s store.RunStore,
 	rec *telemetry.Recorder,
 	gw *llm.GatewayClient,
+	ragSvc *rag.Service,
 	parentSpanID, workerID string,
 	acq *store.LeaseAcquisition,
 ) (llm.ChatResponse, error) {
 	if acq.Run.TaskType == "ticket_agent" && gw != nil {
+		userContent := string(acq.Run.InputPayload)
+		if ragSvc != nil {
+			if obj := decodeObjectUseNumber(acq.Run.InputPayload); obj != nil {
+				if q, ok := obj["kb_query"].(string); ok && strings.TrimSpace(q) != "" {
+					kbVer, _ := obj["kb_version"].(string)
+					subj, _ := obj["subject"].(string)
+					role, _ := obj["role"].(string)
+					if role == "" {
+						role = string(domain.RoleOperator)
+					}
+					if hits, rErr := ragSvc.Search(ctx, rag.SearchRequest{
+						TenantID:      acq.Run.TenantID,
+						Subject:       subj,
+						Role:          role,
+						KBVersion:     kbVer,
+						ModelID:       acq.Run.ModelID,
+						PromptVersion: acq.Run.PromptVersion,
+						Query:         q,
+						TopK:          3,
+					}); rErr == nil && len(hits.Hits) > 0 {
+						var snippets []string
+						for _, h := range hits.Hits {
+							snippets = append(snippets, h.Document.Title+": "+h.Document.Content)
+						}
+						userContent = fmt.Sprintf("%s\nauthorized_kb_context=%s", userContent, strings.Join(snippets, " | "))
+					}
+				}
+			}
+		}
 		return gw.ChatCompletions(ctx, llm.ChatRequest{
 			RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
 			WorkerID: workerID, FencingToken: acq.FencingToken, StepName: "plan_step",
@@ -448,7 +566,7 @@ func runPlanStep(
 			PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
 			Messages: []llm.ChatMessage{
 				{Role: "system", Content: fmt.Sprintf("plan ticket triage prompt_version=%s", acq.Run.PromptVersion)},
-				{Role: "user", Content: string(acq.Run.InputPayload)},
+				{Role: "user", Content: userContent},
 			},
 		})
 	}
@@ -546,13 +664,35 @@ func runWorker(ctx context.Context, db *sql.DB, args []string) {
 	once := fs.Bool("once", false, "process at most one run and exit")
 	taskTypesRaw := fs.String("task-types", "demo_echo", "comma-separated task_type values handled by this worker")
 	gatewayURL := fs.String("gateway-url", os.Getenv("LLM_GATEWAY_URL"), "optional OpenAI-compatible gateway URL for ticket_agent")
+	pricingFile := fs.String("pricing-file", os.Getenv("LLM_PRICING_FILE"), "optional JSON pricing override file")
+	toolEndpoint := fs.String("tool-endpoint", os.Getenv("TOOL_ENDPOINT"), "optional HTTP/MCP tool executor endpoint")
+	toolProtocol := fs.String("tool-protocol", os.Getenv("TOOL_PROTOCOL"), "tool transport protocol: rest | mcp_jsonrpc")
+	otlpEndpoint := fs.String("otlp-endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "optional OTLP/HTTP collector endpoint")
 	_ = fs.Parse(args)
 
 	taskTypes, err := parseAndValidateTaskTypes(*taskTypesRaw)
 	if err != nil {
 		log.Fatal(err)
 	}
-	pool := newRuntimePool(postgres.New(db), *prefix, *concurrency, *leaseTTL, taskTypes, *gatewayURL)
+	pool, otlpExp := newRuntimePoolWithOptions(postgres.New(db), runtimeOptions{
+		Prefix:       *prefix,
+		Concurrency:  *concurrency,
+		LeaseTTL:     *leaseTTL,
+		TaskTypes:    taskTypes,
+		GatewayURL:   *gatewayURL,
+		PricingFile:  *pricingFile,
+		ToolEndpoint: *toolEndpoint,
+		ToolProtocol: *toolProtocol,
+		OTLPEndpoint: *otlpEndpoint,
+		RAGService:   buildRuntimeRAG(db),
+	})
+	if otlpExp != nil {
+		defer func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = otlpExp.Shutdown(sCtx)
+		}()
+	}
 
 	if *once {
 		worked, err := pool.StepOnce(ctx, fmt.Sprintf("%s-1", *prefix))
@@ -579,6 +719,10 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	withDemoWorker := fs.Bool("with-demo-worker", true, "run embedded demo_echo worker pool")
 	taskTypesRaw := fs.String("task-types", "demo_echo", "comma-separated task_type values for embedded worker")
 	gatewayURL := fs.String("gateway-url", os.Getenv("LLM_GATEWAY_URL"), "optional OpenAI-compatible gateway URL")
+	pricingFile := fs.String("pricing-file", os.Getenv("LLM_PRICING_FILE"), "optional JSON pricing override file")
+	toolEndpoint := fs.String("tool-endpoint", os.Getenv("TOOL_ENDPOINT"), "optional HTTP/MCP tool executor endpoint")
+	toolProtocol := fs.String("tool-protocol", os.Getenv("TOOL_PROTOCOL"), "tool transport protocol: rest | mcp_jsonrpc")
+	otlpEndpoint := fs.String("otlp-endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "optional OTLP/HTTP collector endpoint")
 	_ = fs.Parse(args)
 
 	authMode, err := auth.ParseAuthMode(*authModeRaw)
@@ -602,7 +746,9 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	}
 
 	st := postgres.New(db)
+	ragSvc := buildRuntimeRAG(db)
 	srv := api.NewServerWithAuth(st, authCfg)
+	srv.SetRAGService(ragSvc)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv,
@@ -610,8 +756,21 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	}
 
 	var workerWG sync.WaitGroup
+	var otlpExp telemetry.SpanExporter
 	if *withDemoWorker {
-		pool := newRuntimePool(st, "srv-worker", 2, 15*time.Second, taskTypes, *gatewayURL)
+		pool, exp := newRuntimePoolWithOptions(st, runtimeOptions{
+			Prefix:       "srv-worker",
+			Concurrency:  2,
+			LeaseTTL:     15 * time.Second,
+			TaskTypes:    taskTypes,
+			GatewayURL:   *gatewayURL,
+			PricingFile:  *pricingFile,
+			ToolEndpoint: *toolEndpoint,
+			ToolProtocol: *toolProtocol,
+			OTLPEndpoint: *otlpEndpoint,
+			RAGService:   ragSvc,
+		})
+		otlpExp = exp
 		workerWG.Add(1)
 		go func() {
 			defer workerWG.Done()
@@ -636,6 +795,11 @@ func runServe(ctx context.Context, db *sql.DB, args []string) {
 	}
 	<-shutDone
 	workerWG.Wait()
+	if otlpExp != nil {
+		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = otlpExp.Shutdown(sCtx)
+		cancel()
+	}
 }
 
 func runInspect(ctx context.Context, db *sql.DB, args []string) {

@@ -34,6 +34,7 @@ import (
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/migrate"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/rag"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/recovery"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/retry"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
@@ -666,8 +667,8 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 9 {
-		t.Fatalf("expected 9 incremental migrations (0002..0010) after baseline adoption, got %v", applied)
+	if len(applied) != 10 {
+		t.Fatalf("expected 10 incremental migrations (0002..0011) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -1011,8 +1012,8 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 	if err != nil {
 		t.Fatalf("upgrade 0005 -> latest failed: %v", err)
 	}
-	if len(applied) != 5 {
-		t.Fatalf("expected 0006..0010 applied, got %v", applied)
+	if len(applied) != 6 {
+		t.Fatalf("expected 0006..0011 applied, got %v", applied)
 	}
 	st := postgres.New(db)
 	upgradedChild, err := st.GetRun(ctx, childID)
@@ -1337,5 +1338,58 @@ func TestPostgresIntegration_0010NestedAmbiguityRejectedAcrossGrandchildFork(t *
 	}
 	if diffLate.EffectiveTotal.CostMicros != 570 || diffLate.EffectiveTotal.InputTokens+diffLate.EffectiveTotal.OutputTokens != 700 || diffLate.PricingStatus != "complete" {
 		t.Fatalf("expected late original span to keep exact 570/700/complete, got %+v", diffLate)
+	}
+}
+
+func TestPostgresIntegration_Phase4RAGACLsAndSemanticCacheIsolation(t *testing.T) {
+	db, _, _ := openIsolatedTestDB(t, true, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sqlRAG := rag.NewSQLStore(db)
+	svc := rag.NewService(sqlRAG)
+
+	doc, err := svc.IngestDocument(ctx, rag.IngestRequest{
+		TenantID:        "pg-t1",
+		KBVersion:       "kb-2026-12",
+		DocKey:          "incident-playbook",
+		Title:           "Fencing Playbook",
+		Content:         "Use Postgres fencing_token for takeover safety",
+		AllowedSubjects: []string{"alice"},
+	})
+	if err != nil {
+		t.Fatalf("PG RAG ingest failed: %v", err)
+	}
+
+	reqAlice := rag.SearchRequest{
+		TenantID: "pg-t1", Subject: "alice", Role: "viewer", KBVersion: "kb-2026-12",
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1", Query: "fencing takeover safety", TopK: 5, UseCache: true,
+	}
+	resAlice, err := svc.Search(ctx, reqAlice)
+	if err != nil || len(resAlice.Hits) != 1 || resAlice.Hits[0].Document.ID != doc.ID {
+		t.Fatalf("expected Alice authorized on PG RAG, got %+v err=%v", resAlice, err)
+	}
+	digest, _ := sqlRAG.EffectiveACLDigest(ctx, "pg-t1", []string{"user:alice", "role:viewer"}, "kb-2026-12")
+	if err := svc.StoreCache(ctx, reqAlice, digest, "pg-cached-answer"); err != nil {
+		t.Fatalf("StoreCache PG failed: %v", err)
+	}
+	hitAlice, _ := svc.Search(ctx, reqAlice)
+	if !hitAlice.CacheHit || hitAlice.CachedAnswer != "pg-cached-answer" {
+		t.Fatalf("expected PG semantic cache hit, got %+v", hitAlice)
+	}
+
+	// Cross-tenant and unauthorized user are denied.
+	resBob, _ := svc.Search(ctx, rag.SearchRequest{TenantID: "pg-t1", Subject: "bob", Role: "viewer", KBVersion: "kb-2026-12", Query: "fencing takeover safety", UseCache: true})
+	if len(resBob.Hits) != 0 || resBob.CacheHit || resBob.FilteredDenied != 1 {
+		t.Fatalf("expected Bob denied on PG RAG & cache, got %+v", resBob)
+	}
+
+	// Revoke Alice and verify immediate denial + cache invalidation.
+	if err := svc.RevokeAccess(ctx, rag.RevokeRequest{TenantID: "pg-t1", DocID: doc.ID, Subject: "alice"}); err != nil {
+		t.Fatalf("PG revoke failed: %v", err)
+	}
+	afterRevoke, _ := svc.Search(ctx, reqAlice)
+	if len(afterRevoke.Hits) != 0 || afterRevoke.CacheHit || afterRevoke.FilteredDenied != 1 {
+		t.Fatalf("expected immediate PG ACL revocation, got %+v", afterRevoke)
 	}
 }

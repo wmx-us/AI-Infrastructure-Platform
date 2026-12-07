@@ -13,6 +13,7 @@ import (
 
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/auth"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/domain"
+	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/rag"
 	"github.com/wmx-us/ai-infrastructure-platform/runtime/internal/store"
 )
 
@@ -21,6 +22,7 @@ type Server struct {
 	store   store.RunStore
 	authCfg auth.Config
 	mux     *http.ServeMux
+	ragSvc  *rag.Service
 }
 
 // NewServer constructs the HTTP control plane router using dev_headers auth (for unit tests/local dev).
@@ -64,6 +66,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/runs/{id}/eval-export", s.handleEvalExport)
 	s.mux.HandleFunc("POST /v1/eval-reports", s.handleCreateEvalReport)
 	s.mux.HandleFunc("GET /v1/eval-reports", s.handleListEvalReports)
+	s.mux.HandleFunc("POST /v1/rag/documents", s.handleRAGIngestDocument)
+	s.mux.HandleFunc("POST /v1/rag/acls/revoke", s.handleRAGRevokeACL)
+	s.mux.HandleFunc("POST /v1/rag/search", s.handleRAGSearch)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

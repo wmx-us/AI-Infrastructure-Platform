@@ -36,10 +36,11 @@ type SpanInput struct {
 	Attributes       map[string]any
 }
 
-// Recorder records OTel GenAI spans into a durable RunStore.
+// Recorder records OTel GenAI spans into a durable RunStore and optional external SpanExporter.
 type Recorder struct {
-	store store.RunStore
-	now   func() time.Time
+	store    store.RunStore
+	now      func() time.Time
+	exporter SpanExporter
 }
 
 // NewRecorder creates a span recorder backed by RunStore.
@@ -48,6 +49,11 @@ func NewRecorder(s store.RunStore, nowFn func() time.Time) *Recorder {
 		nowFn = time.Now
 	}
 	return &Recorder{store: s, now: nowFn}
+}
+
+// SetExporter attaches an optional external OTLP SpanExporter without delaying DB writes.
+func (r *Recorder) SetExporter(exp SpanExporter) {
+	r.exporter = exp
 }
 
 // ActiveSpan represents an in-progress OTel span awaiting Finish.
@@ -136,6 +142,9 @@ func (a *ActiveSpan) Finish(ctx context.Context, inputTokens, outputTokens, cost
 
 	if err := a.rec.store.RecordSpan(ctx, a.span); err != nil {
 		return domain.Span{}, err
+	}
+	if a.rec.exporter != nil {
+		a.rec.exporter.ExportSpan(ctx, a.span)
 	}
 	return a.span, nil
 }
