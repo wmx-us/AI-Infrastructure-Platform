@@ -75,7 +75,13 @@ func (s *Store) CreateRun(_ context.Context, in store.CreateRunInput) (domain.Ru
 	if in.IdempotencyKey != "" {
 		idemKey := in.TenantID + "\x00" + in.IdempotencyKey
 		if existingID, ok := s.idempotency[idemKey]; ok {
-			return cloneRun(s.runs[existingID]), false, nil
+			existing := cloneRun(s.runs[existingID])
+			checkIn := in
+			checkIn.TaskType = taskType
+			if err := store.ValidateIdempotentMatch(existing, checkIn); err != nil {
+				return domain.Run{}, false, err
+			}
+			return existing, false, nil
 		}
 	}
 
@@ -639,10 +645,16 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 		}
 		s.mu.Unlock()
 		if exists {
-			if existing.ParentRunID != parent.ID || existing.ForkedFromCheckpointID != ckpt.ID || existing.ForkSideEffectMode != mode {
-				return domain.Run{}, false, fmt.Errorf("%w: key already used by another run or fork target", domain.ErrIdempotencyConflict)
+			if err := store.ValidateIdempotentMatch(existing, store.CreateRunInput{
+				TaskType:               parent.TaskType,
+				ParentRunID:            parent.ID,
+				ForkedFromCheckpointID: ckpt.ID,
+				ForkSideEffectMode:     mode,
+				ModelID:                in.ModelID,
+				PromptVersion:          in.PromptVersion,
+			}); err != nil {
+				return domain.Run{}, false, err
 			}
-			return existing, false, nil
 		}
 	}
 	parentEvents, err := s.ListEvents(ctx, in.ParentRunID)

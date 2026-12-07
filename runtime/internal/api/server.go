@@ -364,11 +364,15 @@ func (s *Server) handleEvalExport(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	ancestorPrefix, ckptPrefixes := store.ComputeExportCheckpointPrefixes(r.Context(), s.store, run, spans)
+	ancestorPrefix, ckptPrefixes, err := store.ComputeExportCheckpointPrefixes(r.Context(), s.store, run, spans)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":                 auth.ProjectRunForEvalExport(run, p),
 		"events":              auth.ProjectEventsForEvalExport(events, p, run.TenantID),
-		"spans":               spans,
+		"spans":               auth.ProjectSpansForEvalExport(spans, p, run.TenantID),
 		"ancestor_prefix":     ancestorPrefix,
 		"checkpoint_prefixes": ckptPrefixes,
 	})

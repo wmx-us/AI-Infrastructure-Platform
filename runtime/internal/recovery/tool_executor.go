@@ -147,11 +147,25 @@ func (e *Executor) getFlight(k flightKey) *flightState {
 	return e.inFlight[k]
 }
 
-// ToolExecutionResult captures both the recovered/produced receipt and whether this
-// invocation reused an already-completed receipt rather than executing the driver anew.
+// ToolExecutionResult captures both the recovered/produced receipt and execution provenance.
 type ToolExecutionResult struct {
-	Receipt       map[string]any
-	ReusedReceipt bool
+	Receipt          map[string]any
+	ReusedReceipt    bool
+	DidExecuteDriver bool
+}
+
+type driverExecTracker struct {
+	inner    ToolDriver
+	executed bool
+}
+
+func (t *driverExecTracker) Execute(ctx context.Context, req ToolRequest) ToolOutcome {
+	t.executed = true
+	return t.inner.Execute(ctx, req)
+}
+
+func (t *driverExecTracker) Lookup(ctx context.Context, req ToolRequest) LookupOutcome {
+	return t.inner.Lookup(ctx, req)
 }
 
 // ExecuteOrRecover atomically claims or loads a tool call from the store.
@@ -166,7 +180,7 @@ func (e *Executor) ExecuteOrRecover(ctx context.Context, req ToolRequest, driver
 }
 
 // ExecuteOrRecoverDetailed behaves identically to ExecuteOrRecover while reporting
-// whether an already-persisted tool receipt was reused without re-executing the step.
+// whether an already-persisted tool receipt was reused and whether driver.Execute ran.
 func (e *Executor) ExecuteOrRecoverDetailed(ctx context.Context, req ToolRequest, driver ToolDriver) (ToolExecutionResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ToolExecutionResult{}, err
@@ -174,6 +188,7 @@ func (e *Executor) ExecuteOrRecoverDetailed(ctx context.Context, req ToolRequest
 	if req.IdempotencyKey == "" {
 		req.IdempotencyKey = fmt.Sprintf("%s:%s", req.RunID, req.StepName)
 	}
+	trackedDriver := &driverExecTracker{inner: driver}
 
 	claimPayload := domain.RedactPayload(map[string]any{
 		"tool_name": req.ToolName,
@@ -194,19 +209,19 @@ func (e *Executor) ExecuteOrRecoverDetailed(ctx context.Context, req ToolRequest
 
 	claim, err := e.store.ClaimOrLoadToolCall(ctx, claimReq)
 	if err != nil {
-		return ToolExecutionResult{}, err
+		return ToolExecutionResult{DidExecuteDriver: false}, err
 	}
 
 	switch claim.Status {
 	case store.ToolClaimCompleted:
-		return ToolExecutionResult{Receipt: claim.Receipt, ReusedReceipt: true}, nil
+		return ToolExecutionResult{Receipt: claim.Receipt, ReusedReceipt: true, DidExecuteDriver: false}, nil
 
 	case store.ToolClaimAlreadyStarted, store.ToolClaimRecoveryInFlight:
 		rec, err := e.waitForSameLeaseCompletion(ctx, req, claimReq)
 		if err != nil {
-			return ToolExecutionResult{}, err
+			return ToolExecutionResult{DidExecuteDriver: false}, err
 		}
-		return ToolExecutionResult{Receipt: rec, ReusedReceipt: true}, nil
+		return ToolExecutionResult{Receipt: rec, ReusedReceipt: true, DidExecuteDriver: false}, nil
 
 	case store.ToolClaimRecoveryAcquired:
 		finishFlight := e.startFlight(flightKey{
@@ -227,31 +242,31 @@ func (e *Executor) ExecuteOrRecoverDetailed(ctx context.Context, req ToolRequest
 		defer finishFlight()
 
 		if err := ctx.Err(); err != nil {
-			return ToolExecutionResult{}, err
+			return ToolExecutionResult{DidExecuteDriver: false}, err
 		}
 		callCtx, cancelCall := withOptionalTimeout(ctx, req.CallTimeout)
-		outcome := driver.Execute(callCtx, req)
+		outcome := trackedDriver.Execute(callCtx, req)
 		cancelCall()
 		if outcome.Err == nil && !outcome.Ambiguous {
 			rec, err := e.persistSuccess(ctx, req, outcome.Receipt)
-			return ToolExecutionResult{Receipt: rec, ReusedReceipt: false}, err
+			return ToolExecutionResult{Receipt: rec, ReusedReceipt: false, DidExecuteDriver: trackedDriver.executed}, err
 		}
 		if outcome.Err != nil && !outcome.Ambiguous {
-			return ToolExecutionResult{}, e.persistDefiniteFailure(ctx, req, outcome.Err)
+			return ToolExecutionResult{DidExecuteDriver: trackedDriver.executed}, e.persistDefiniteFailure(ctx, req, outcome.Err)
 		}
 	}
 
 	switch req.Capability {
 	case domain.ToolCapabilityIdempotent:
-		rec, err := e.recoverIdempotent(ctx, req, driver)
-		return ToolExecutionResult{Receipt: rec, ReusedReceipt: false}, err
+		rec, err := e.recoverIdempotent(ctx, req, trackedDriver)
+		return ToolExecutionResult{Receipt: rec, ReusedReceipt: false, DidExecuteDriver: trackedDriver.executed}, err
 	case domain.ToolCapabilityQueryable:
-		rec, err := e.recoverQueryable(ctx, req, driver)
-		return ToolExecutionResult{Receipt: rec, ReusedReceipt: false}, err
+		rec, err := e.recoverQueryable(ctx, req, trackedDriver)
+		return ToolExecutionResult{Receipt: rec, ReusedReceipt: false, DidExecuteDriver: trackedDriver.executed}, err
 	case domain.ToolCapabilityOpaque:
-		return ToolExecutionResult{}, e.enterNeedsReconciliation(ctx, req, "opaque tool outcome unknown; automatic retry forbidden")
+		return ToolExecutionResult{DidExecuteDriver: trackedDriver.executed}, e.enterNeedsReconciliation(ctx, req, "opaque tool outcome unknown; automatic retry forbidden")
 	default:
-		return ToolExecutionResult{}, e.enterNeedsReconciliation(ctx, req, fmt.Sprintf("unknown tool capability %q", req.Capability))
+		return ToolExecutionResult{DidExecuteDriver: trackedDriver.executed}, e.enterNeedsReconciliation(ctx, req, fmt.Sprintf("unknown tool capability %q", req.Capability))
 	}
 }
 

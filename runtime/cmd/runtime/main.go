@@ -302,18 +302,22 @@ func newRuntimePool(
 				IdempotencyKey: toolIdemKey,
 				Args:           map[string]any{"worker": workerID, "fork_mode": string(acq.Run.ForkSideEffectMode)},
 			}, driver)
-			if err != nil || !execRes.ReusedReceipt {
+			if !execRes.ReusedReceipt && execRes.DidExecuteDriver {
 				toolSpan := rec.Start(telemetry.SpanInput{
 					RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
 					ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
 					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+					StartedAt: toolStart,
 				})
-				dur := time.Since(toolStart).Milliseconds()
-				if dur <= 0 {
-					dur = 1
-				}
-				_ = dur
 				_, _ = toolSpan.Finish(execCtx, 0, 0, 50, err, map[string]any{"cost_status": "priced"})
+			} else if err != nil && !execRes.ReusedReceipt {
+				toolSpan := rec.Start(telemetry.SpanInput{
+					RunID: acq.Run.ID, TenantID: acq.Run.TenantID, TraceID: acq.Run.TraceID,
+					ParentSpanID: rootSpan.SpanID(), Name: "tool.echo", Kind: domain.SpanKindTool,
+					StepName: "tool_step", ModelID: acq.Run.ModelID, PromptVersion: acq.Run.PromptVersion, PricingVersion: acq.Run.PricingVersion,
+					StartedAt: toolStart,
+				})
+				_, _ = toolSpan.Finish(execCtx, 0, 0, 0, err, map[string]any{"cost_status": "not_executed"})
 			}
 			if err != nil {
 				_, _ = rootSpan.Finish(execCtx, 0, 0, 0, err, nil)
@@ -333,7 +337,7 @@ func newRuntimePool(
 		}
 
 		done := domain.RunStatusCompleted
-		finalOut := buildFinalRunOutput(acq.Run, toolIdemKey, receipt, planRespContent, synthContent, approvalDecision)
+		finalOut := buildFinalRunOutput(acq.Run, receipt, planRespContent, synthContent, approvalDecision)
 		_, commitErr := s.CommitTransaction(execCtx, store.CommitRequest{
 			RunID:         acq.Run.ID,
 			WorkerID:      workerID,
@@ -386,7 +390,7 @@ func runPlanStep(
 		Events: []store.NewEvent{
 			{EventType: domain.EventStepStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"step": "plan_step", "attempt": 1})},
 			{EventType: domain.EventLLMCallStarted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "attempt": 1})},
-			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25})},
+			{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: domain.RedactPayload(map[string]any{"model_id": acq.Run.ModelID, "prompt_version": acq.Run.PromptVersion, "input_tokens": 320, "output_tokens": 110, "latency_ms": 25, "content": `{"plan":"completed"}`})},
 		},
 	}); err != nil {
 		return llm.ChatResponse{}, err
@@ -633,6 +637,11 @@ func (d *cliEchoDriver) Lookup(_ context.Context, _ recovery.ToolRequest) recove
 func findCompletedLLMStep(events []domain.Event, stepName string) (bool, string) {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].EventType == domain.EventLLMCallCompleted && events[i].StepName == stepName {
+			if obj := decodeObjectUseNumber(events[i].Payload); obj != nil {
+				if c, ok := obj["content"].(string); ok {
+					return true, c
+				}
+			}
 			return true, ""
 		}
 	}
@@ -687,11 +696,11 @@ func shouldRequireApproval(inputPayload json.RawMessage) bool {
 		return true
 	}
 	if num, ok := obj["cost_usd"].(json.Number); ok {
-		if v, err := strconv.ParseFloat(num.String(), 64); err == nil && v >= 500 {
+		if v, err := strconv.ParseFloat(num.String(), 64); err == nil && v > 0 {
 			return true
 		}
 	}
-	if action, ok := obj["action"].(string); ok && strings.Contains(strings.ToLower(action), "high_risk") {
+	if action, ok := obj["action"].(string); ok && strings.TrimSpace(action) != "" {
 		return true
 	}
 	return false
@@ -699,19 +708,25 @@ func shouldRequireApproval(inputPayload json.RawMessage) bool {
 
 func buildFinalRunOutput(
 	run domain.Run,
-	toolKey string,
 	receipt map[string]any,
 	planContent string,
 	synthContent string,
 	approvalDecision string,
 ) json.RawMessage {
 	out := make(map[string]any)
+	protected := map[string]bool{
+		"tool":              true,
+		"idempotency_key":   true,
+		"executed_at":       true,
+		"approval_decision": true,
+	}
 	for k, v := range receipt {
 		out[k] = v
 	}
 	if inputObj := decodeObjectUseNumber(run.InputPayload); inputObj != nil {
 		if orderID, ok := inputObj["order_id"]; ok {
 			out["order_id"] = orderID
+			protected["order_id"] = true
 		}
 	}
 	for _, content := range []string{planContent, synthContent} {
@@ -719,6 +734,9 @@ func buildFinalRunOutput(
 		if strings.HasPrefix(trimmed, "{") {
 			if parsed := decodeObjectUseNumber(json.RawMessage(trimmed)); parsed != nil {
 				for k, v := range parsed {
+					if protected[k] {
+						continue
+					}
 					out[k] = v
 				}
 			}
@@ -733,15 +751,6 @@ func buildFinalRunOutput(
 		}
 	} else if _, exists := out["summary"]; !exists {
 		out["summary"] = "completed"
-	}
-	if run.TaskType == "ticket_agent" {
-		if tid, _ := out["ticket_id"].(string); tid == "" && toolKey != "" {
-			short := toolKey
-			if len(short) > 12 {
-				short = short[:12]
-			}
-			out["ticket_id"] = "TKT-" + short
-		}
 	}
 	if approvalDecision != "" {
 		out["approval_decision"] = approvalDecision

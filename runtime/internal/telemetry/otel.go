@@ -29,6 +29,7 @@ type SpanInput struct {
 	InputTokens    int64
 	OutputTokens   int64
 	CostMicros     int64
+	StartedAt      time.Time
 	Attributes     map[string]any
 }
 
@@ -54,7 +55,10 @@ type ActiveSpan struct {
 
 // Start opens a new OTel GenAI span and returns an ActiveSpan handle.
 func (r *Recorder) Start(in SpanInput) *ActiveSpan {
-	started := r.now().UTC()
+	started := in.StartedAt.UTC()
+	if started.IsZero() {
+		started = r.now().UTC()
+	}
 	attrs := domain.RedactPayload(in.Attributes)
 	return &ActiveSpan{
 		rec: r,

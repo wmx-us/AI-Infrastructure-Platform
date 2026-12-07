@@ -666,8 +666,8 @@ func TestPostgresIntegration_IncrementalUpgradeAndTaskTypeIsolation(t *testing.T
 	if err != nil {
 		t.Fatalf("incremental upgrade failed: %v", err)
 	}
-	if len(applied) != 6 {
-		t.Fatalf("expected 6 incremental migrations (0002..0007) after baseline adoption, got %v", applied)
+	if len(applied) != 7 {
+		t.Fatalf("expected 7 incremental migrations (0002..0008) after baseline adoption, got %v", applied)
 	}
 	appliedAgain, err := migrate.Up(ctx, db, "../../../migrations", "")
 	if err != nil {
@@ -1006,13 +1006,13 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 		t.Fatal(err)
 	}
 
-	// Upgrade to 0006 + 0007 and verify 0007 backfilled fork_source_step_name & _inherited_tool_keys!
+	// Upgrade to 0006 + 0007 + 0008 and verify fork_source_step_name & _inherited_tool_keys backfilled.
 	applied, err := migrate.Up(ctx, db, migrationsDir, "")
 	if err != nil {
 		t.Fatalf("upgrade 0005 -> latest failed: %v", err)
 	}
-	if len(applied) != 2 {
-		t.Fatalf("expected 0006 and 0007 applied, got %v", applied)
+	if len(applied) != 3 {
+		t.Fatalf("expected 0006, 0007, 0008 applied, got %v", applied)
 	}
 	st := postgres.New(db)
 	upgradedChild, err := st.GetRun(ctx, childID)
@@ -1058,5 +1058,83 @@ func TestPostgresIntegration_Upgrade0005LegacyForkAndSafe0006DowngradeWithTakeov
 	var restoredType string
 	if err := db.QueryRowContext(ctx, `SELECT event_type FROM events WHERE run_id = $1::uuid AND seq = 3`, parentID).Scan(&restoredType); err != nil || restoredType != "tool_takeover_claimed" {
 		t.Fatalf("expected restored tool_takeover_claimed after 0006 re-up, got %q err=%v", restoredType, err)
+	}
+}
+
+func TestPostgresIntegration_Recompute0006WrongInheritedKeyAndConcurrentCrossParentForkConflict(t *testing.T) {
+	// 1. Seed a 0006-era B(new_operation) -> C(continue_same_operation) where C wrongly carries A's key
+	//    and A->B->C where C already persisted in-flight tool_call_started with B's key; then apply 0008.
+	db, _, _ := openIsolatedTestDB(t, true, "0006")
+	migrationsDir := "../../../migrations"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var rootA, ckptA, branchB, ckptB, childC, inFlightC string
+	_ = db.QueryRowContext(ctx, `INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, input_payload) VALUES ('pg-re', 'th', 'tr-a', 'demo_echo', 'completed', '{}'::jsonb) RETURNING id::text`).Scan(&rootA)
+	_ = db.QueryRowContext(ctx, `INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) VALUES ($1::uuid, 'th', 'tool_step', 2, '{}'::jsonb) RETURNING id::text`, rootA).Scan(&ckptA)
+	_ = db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload)
+		VALUES ('pg-re', 'th', 'tr-b', 'demo_echo', 'completed', $1::uuid, $2::uuid, 'tool_step', 'new_operation', jsonb_build_object('_inherited_tool_keys', jsonb_build_object('tool_step', $1::text || ':tool_step')), '{}'::jsonb)
+		RETURNING id::text`, rootA, ckptA).Scan(&branchB)
+	_ = db.QueryRowContext(ctx, `INSERT INTO checkpoints (run_id, thread_id, step_name, covered_event_seq, state_snapshot) VALUES ($1::uuid, 'th', 'tool_step', 2, '{}'::jsonb) RETURNING id::text`, branchB).Scan(&ckptB)
+	_ = db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload)
+		VALUES ('pg-re', 'th', 'tr-c1', 'demo_echo', 'queued', $1::uuid, $2::uuid, 'tool_step', 'continue_same_operation', jsonb_build_object('_inherited_tool_keys', jsonb_build_object('tool_step', $3::text || ':tool_step')), '{}'::jsonb)
+		RETURNING id::text`, branchB, ckptB, rootA).Scan(&childC)
+
+	// Also create inFlightC whose own tool_call_started already persisted branchB's key while wrongly inheriting rootA.
+	_ = db.QueryRowContext(ctx, `
+		INSERT INTO runs (tenant_id, thread_id, trace_id, task_type, status, last_event_seq, parent_run_id, forked_from_checkpoint_id, fork_source_step_name, fork_side_effect_mode, fork_overrides, input_payload)
+		VALUES ('pg-re', 'th', 'tr-c2', 'demo_echo', 'running', 2, $1::uuid, $2::uuid, 'tool_step', 'continue_same_operation', jsonb_build_object('_inherited_tool_keys', jsonb_build_object('tool_step', $3::text || ':tool_step')), '{}'::jsonb)
+		RETURNING id::text`, branchB, ckptB, rootA).Scan(&inFlightC)
+	_, _ = db.ExecContext(ctx, `INSERT INTO events (run_id, seq, event_type, step_name, fencing_token, idempotency_key, tool_capability, payload) VALUES ($1::uuid, 2, 'tool_call_started', 'tool_step', 1, 'persisted-c-key', 'idempotent', '{}'::jsonb)`, inFlightC)
+
+	if _, err := migrate.Up(ctx, db, migrationsDir, ""); err != nil {
+		t.Fatalf("upgrade 0006 -> 0008 failed: %v", err)
+	}
+	st := postgres.New(db)
+	gotC, _ := st.GetRun(ctx, childC)
+	if k := store.ResolveEffectiveToolKey(ctx, st, gotC, "tool_step"); k != branchB+":tool_step" {
+		t.Fatalf("0008 should recompute childC inherited key to branchB %q, got %q", branchB+":tool_step", k)
+	}
+	gotInFlight, _ := st.GetRun(ctx, inFlightC)
+	if k := store.ResolveEffectiveToolKey(ctx, st, gotInFlight, "tool_step"); k != "persisted-c-key" {
+		t.Fatalf("in-flight child must preserve persisted tool_call_started key, got %q", k)
+	}
+
+	// 2. Concurrent ForkRun on DIFFERENT parents with SAME idempotency_key: one succeeds, one MUST get ErrIdempotencyConflict!
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	runs := make(chan domain.Run, 2)
+	for _, target := range []struct {
+		p, ck string
+	}{{rootA, ckptA}, {branchB, ckptB}} {
+		wg.Add(1)
+		go func(parentID, ckptID string) {
+			defer wg.Done()
+			r, _, err := st.ForkRun(ctx, store.ForkRunInput{
+				ParentRunID: parentID, CheckpointID: ckptID, IdempotencyKey: "race-fork-key-1",
+				ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+			})
+			errs <- err
+			runs <- r
+		}(target.p, target.ck)
+	}
+	wg.Wait()
+	close(errs)
+	close(runs)
+
+	var okCount, conflictCount int
+	for e := range errs {
+		if e == nil {
+			okCount++
+		} else if errors.Is(e, domain.ErrIdempotencyConflict) {
+			conflictCount++
+		} else {
+			t.Fatalf("unexpected concurrent fork error: %v", e)
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("expected 1 success and 1 ErrIdempotencyConflict under concurrent cross-parent fork, got ok=%d conflict=%d", okCount, conflictCount)
 	}
 }

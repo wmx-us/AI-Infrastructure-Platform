@@ -65,6 +65,11 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 			WHERE tenant_id = $1 AND idempotency_key = $2
 		`, in.TenantID, in.IdempotencyKey))
 		if err == nil {
+			checkIn := in
+			checkIn.TaskType = taskType
+			if matchErr := store.ValidateIdempotentMatch(existing, checkIn); matchErr != nil {
+				return domain.Run{}, false, matchErr
+			}
 			return existing, false, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -100,6 +105,11 @@ func (s *Store) CreateRun(ctx context.Context, in store.CreateRunInput) (domain.
 		`, in.TenantID, in.IdempotencyKey))
 		if fetchErr != nil {
 			return domain.Run{}, false, fetchErr
+		}
+		checkIn := in
+		checkIn.TaskType = taskType
+		if matchErr := store.ValidateIdempotentMatch(existing, checkIn); matchErr != nil {
+			return domain.Run{}, false, matchErr
 		}
 		return existing, false, nil
 	}
@@ -873,12 +883,17 @@ func (s *Store) ForkRun(ctx context.Context, in store.ForkRunInput) (domain.Run,
 			WHERE tenant_id = $1 AND idempotency_key = $2
 		`, parent.TenantID, in.IdempotencyKey))
 		if fetchErr == nil {
-			if existing.ParentRunID != parent.ID || existing.ForkedFromCheckpointID != ckpt.ID || existing.ForkSideEffectMode != mode {
-				return domain.Run{}, false, fmt.Errorf("%w: key already used by another run or fork target", domain.ErrIdempotencyConflict)
+			if matchErr := store.ValidateIdempotentMatch(existing, store.CreateRunInput{
+				TaskType:               parent.TaskType,
+				ParentRunID:            parent.ID,
+				ForkedFromCheckpointID: ckpt.ID,
+				ForkSideEffectMode:     mode,
+				ModelID:                in.ModelID,
+				PromptVersion:          in.PromptVersion,
+			}); matchErr != nil {
+				return domain.Run{}, false, matchErr
 			}
-			return existing, false, nil
-		}
-		if !errors.Is(fetchErr, sql.ErrNoRows) {
+		} else if !errors.Is(fetchErr, sql.ErrNoRows) {
 			return domain.Run{}, false, fetchErr
 		}
 	}

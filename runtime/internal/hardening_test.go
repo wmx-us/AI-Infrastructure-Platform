@@ -701,3 +701,167 @@ func TestHardening2_PermanentGateway400TransitionsRunToFailedAndSanitizesBearer(
 		t.Fatalf("bearer placeholder/secret leaked in error message: %q", got.ErrorMessage)
 	}
 }
+
+func TestHardening3_InFlightKeyPreserved_CrossBoundarySiblings_FailedPreview_UsageAndExport(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := memory.New(clk.Now)
+	rec := telemetry.NewRecorder(st, clk.Now)
+
+	// 1. Pre-existing tool_call_started on grandchild C MUST be honored by ResolveEffectiveToolKey
+	//    even if parent B / root A had different keys.
+	rootA, _, err := st.CreateRun(ctx, store.CreateRunInput{
+		TenantID: "t1", ThreadID: "th", TraceID: "tr-a", TaskType: "demo_echo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acqA, err := st.AcquireOrTakeoverLease(ctx, "w-a", 30*time.Second, "demo_echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckptAPlan, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w-a", FencingToken: acqA.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "plan_step", StateSnapshot: json.RawMessage(`{"x":1}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spAPlan := rec.Start(telemetry.SpanInput{RunID: rootA.ID, TenantID: "t1", TraceID: "tr-a", Kind: domain.SpanKindLLM, StepName: "plan_step"})
+	_, _ = spAPlan.Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w-a", FencingToken: acqA.FencingToken,
+		Events: []store.NewEvent{{EventType: domain.EventLLMCallCompleted, StepName: "plan_step", Payload: json.RawMessage(`{"input_tokens":320,"output_tokens":110}`)}},
+	})
+	ckptATool, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w-a", FencingToken: acqA.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"x":1}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	childB, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptATool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acqB, err := st.AcquireOrTakeoverLease(ctx, "w-b", 30*time.Second, "demo_echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckptBTool, err := st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: childB.ID, WorkerID: "w-b", FencingToken: acqB.FencingToken,
+		Checkpoint: &store.NewCheckpoint{StepName: "tool_step", StateSnapshot: json.RawMessage(`{"x":1}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grandC, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: childB.ID, CheckpointID: ckptBTool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectContinueSameOperation,
+	})
+	acqC, _ := st.AcquireOrTakeoverLease(ctx, "w-c", 30*time.Second, "demo_echo")
+	if _, err := st.ClaimOrLoadToolCall(ctx, store.ClaimToolCallRequest{
+		RunID: grandC.ID, WorkerID: "w-c", FencingToken: acqC.FencingToken,
+		StepName: "tool_step", ToolName: "echo_tool", Capability: domain.ToolCapabilityIdempotent,
+		IdempotencyKey: "persisted-in-flight-b-key", Payload: json.RawMessage(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if key := store.ResolveEffectiveToolKey(ctx, st, grandC, "tool_step"); key != "persisted-in-flight-b-key" {
+		t.Fatalf("expected persisted in-flight tool key, got %q", key)
+	}
+
+	// 2. Cross-boundary siblings: sibPlan forked at plan_step (570/700) vs sibTool forked at tool_step (266/270 + 304/430 ancestor).
+	sibPlan, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptAPlan.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1",
+	})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: sibPlan.ID, TenantID: "t1", TraceID: "tr-sp", Kind: domain.SpanKindLLM, StepName: "plan_step"}).Finish(ctx, 320, 110, 304, nil, map[string]any{"cost_status": "priced"})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: sibPlan.ID, TenantID: "t1", TraceID: "tr-sp", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: sibPlan.ID, TenantID: "t1", TraceID: "tr-sp", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	sibTool, _, _ := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptATool.Checkpoint.ID, ForkSideEffectMode: domain.ForkSideEffectNewOperation,
+		ModelID: "gpt-4.1-mini", PromptVersion: "v1",
+	})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: sibTool.ID, TenantID: "t1", TraceID: "tr-st", Kind: domain.SpanKindTool, StepName: "tool_step"}).Finish(ctx, 0, 0, 50, nil, map[string]any{"cost_status": "priced"})
+	_, _ = rec.Start(telemetry.SpanInput{RunID: sibTool.ID, TenantID: "t1", TraceID: "tr-st", Kind: domain.SpanKindLLM, StepName: "synthesize_step"}).Finish(ctx, 180, 90, 216, nil, map[string]any{"cost_status": "priced"})
+
+	dFwd, err := st.DiffRuns(ctx, sibPlan.ID, sibTool.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dRev, err := st.DiffRuns(ctx, sibTool.ID, sibPlan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []store.RunDiffResult{dFwd, dRev} {
+		if d.Mode != "fork_aligned" || d.DeltaPostFork.CostMicros != 0 || d.EffectiveTotal.CostMicros != 570 || (d.EffectiveTotal.InputTokens+d.EffectiveTotal.OutputTokens) != 700 {
+			t.Fatalf("cross-boundary sibling diff mismatch: %+v", d)
+		}
+	}
+
+	// 3. ForkRun with same idempotency_key across different parent or mutated model_id returns 409 Conflict.
+	_, _, err = st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptATool.Checkpoint.ID, IdempotencyKey: "fork-conflict-1", ModelID: "gpt-4.1-mini",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: childB.ID, CheckpointID: ckptBTool.Checkpoint.ID, IdempotencyKey: "fork-conflict-1", ModelID: "gpt-4.1-mini",
+	}); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict on cross-parent key reuse, got %v", err)
+	}
+	if _, _, err := st.ForkRun(ctx, store.ForkRunInput{
+		ParentRunID: rootA.ID, CheckpointID: ckptATool.Checkpoint.ID, IdempotencyKey: "fork-conflict-1", ModelID: "gpt-4.1",
+	}); !errors.Is(err, domain.ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict on mutated model_id, got %v", err)
+	}
+
+	// 4. Failed parent fork preview from plan_step predicts upcoming tool_step execution.
+	failedStatus := domain.RunStatusFailed
+	_, _ = st.CommitTransaction(ctx, store.CommitRequest{
+		RunID: rootA.ID, WorkerID: "w-a", FencingToken: acqA.FencingToken, NextStatus: &failedStatus, ErrorMessage: "boom",
+	})
+	prev, err := st.ForkPreview(ctx, rootA.ID, ckptAPlan.Checkpoint.ID)
+	if err != nil || len(prev.ReexecutedSideEffectSteps) != 1 || !prev.ReexecutedSideEffectSteps[0].Predicted {
+		t.Fatalf("expected failed parent fork preview to predict tool_step, got %+v err=%v", prev, err)
+	}
+
+	// 5. Missing gateway usage sets cost_status="unknown_usage" and persists content in EventLLMCallCompleted.
+	runUsage, _, _ := st.CreateRun(ctx, store.CreateRunInput{TenantID: "t1", ThreadID: "th-u", TraceID: "tr-u"})
+	gwNoUsage := &llm.GatewayClient{
+		BaseURL: "http://gw.local", PricingTable: llm.DefaultPricingTable(), Recorder: rec, Store: st,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"{\"ticket_id\":\"VENDOR-99\"}"}}]}`)),
+				}, nil
+			}),
+		},
+	}
+	acqU, _ := st.AcquireOrTakeoverLease(ctx, "w-u", 30*time.Second)
+	for acqU.Run.ID != runUsage.ID {
+		acqU, _ = st.AcquireOrTakeoverLease(ctx, "w-u", 30*time.Second)
+	}
+	respU, err := gwNoUsage.ChatCompletions(ctx, llm.ChatRequest{
+		RunID: runUsage.ID, TenantID: "t1", TraceID: "tr-u", WorkerID: "w-u", FencingToken: acqU.FencingToken,
+		StepName: "synthesize_step", ModelID: "gpt-4.1-mini", PricingVersion: "2026-12",
+	})
+	if err != nil || respU.CostKnown {
+		t.Fatalf("expected CostKnown=false when usage omitted, got %+v err=%v", respU, err)
+	}
+	uSpans, _ := st.ListSpans(ctx, runUsage.ID)
+	if len(uSpans) != 1 || !strings.Contains(string(uSpans[0].Attributes), `"cost_status":"unknown_usage"`) {
+		t.Fatalf("expected unknown_usage span attribute, got %+v", uSpans)
+	}
+	uEvs, _ := st.ListEvents(ctx, runUsage.ID)
+	if len(uEvs) < 2 || !strings.Contains(string(uEvs[len(uEvs)-1].Payload), "VENDOR-99") {
+		t.Fatalf("expected llm_call_completed to persist content for recovery, got %+v", uEvs)
+	}
+}

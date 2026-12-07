@@ -185,9 +185,9 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				Choices []struct {
 					Message ChatMessage `json:"message"`
 				} `json:"choices"`
-				Usage struct {
-					PromptTokens     int64 `json:"prompt_tokens"`
-					CompletionTokens int64 `json:"completion_tokens"`
+				Usage *struct {
+					PromptTokens     *int64 `json:"prompt_tokens"`
+					CompletionTokens *int64 `json:"completion_tokens"`
 				} `json:"usage"`
 			}
 			if decErr := json.Unmarshal(respBody, &parsed); decErr != nil {
@@ -198,9 +198,26 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				content = parsed.Choices[0].Message.Content
 			}
 
-			costMicros, costKnown := ComputeCostMicros(c.PricingTable, req.ModelID, req.PricingVersion, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens)
+			var promptTok, compTok int64
+			usagePresent := parsed.Usage != nil && parsed.Usage.PromptTokens != nil && parsed.Usage.CompletionTokens != nil
+			if usagePresent {
+				promptTok = *parsed.Usage.PromptTokens
+				compTok = *parsed.Usage.CompletionTokens
+			} else if parsed.Usage != nil {
+				if parsed.Usage.PromptTokens != nil {
+					promptTok = *parsed.Usage.PromptTokens
+				}
+				if parsed.Usage.CompletionTokens != nil {
+					compTok = *parsed.Usage.CompletionTokens
+				}
+			}
+
+			costMicros, costKnown := ComputeCostMicros(c.PricingTable, req.ModelID, req.PricingVersion, promptTok, compTok)
 			costStatus := "unknown_pricing"
-			if costKnown {
+			if !usagePresent {
+				costStatus = "unknown_usage"
+				costKnown = false
+			} else if costKnown {
 				costStatus = "priced"
 			}
 
@@ -217,8 +234,9 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 							Payload: domain.RedactPayload(map[string]any{
 								"model_id":       req.ModelID,
 								"prompt_version": req.PromptVersion,
-								"input_tokens":   parsed.Usage.PromptTokens,
-								"output_tokens":  parsed.Usage.CompletionTokens,
+								"input_tokens":   promptTok,
+								"output_tokens":  compTok,
+								"content":        content,
 							}),
 						},
 					},
@@ -227,15 +245,17 @@ func (c *GatewayClient) ChatCompletions(ctx context.Context, req ChatRequest) (C
 				}
 			}
 			if span != nil {
-				_, _ = span.Finish(ctx, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, costMicros, nil, map[string]any{
+				if _, spanErr := span.Finish(ctx, promptTok, compTok, costMicros, nil, map[string]any{
 					"attempts":    attempt + 1,
 					"cost_status": costStatus,
-				})
+				}); spanErr != nil {
+					return ChatResponse{}, spanErr
+				}
 			}
 			return ChatResponse{
 				Content:      content,
-				InputTokens:  parsed.Usage.PromptTokens,
-				OutputTokens: parsed.Usage.CompletionTokens,
+				InputTokens:  promptTok,
+				OutputTokens: compTok,
 				CostMicros:   costMicros,
 				CostKnown:    costKnown,
 				Attempts:     attempt + 1,

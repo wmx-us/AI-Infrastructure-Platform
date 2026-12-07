@@ -3,6 +3,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -250,33 +251,98 @@ func ProjectRunForRole(run domain.Run, p domain.Principal) domain.Run {
 }
 
 // ProjectRunForEvalExport strips snapshot-derived input_payload and fork_overrides when
-// the caller lacks ActionViewCheckpoints, while keeping sanitized output_payload for grading (ADR-0011).
+// the caller lacks ActionViewCheckpoints, keeping eval-relevant outputs sanitized (ADR-0011, ADR-0012).
 func ProjectRunForEvalExport(run domain.Run, p domain.Principal) domain.Run {
 	if Authorize(p, ActionViewCheckpoints, run.TenantID) == nil {
 		return run
 	}
 	run.InputPayload = nil
 	run.ForkOverrides = nil
+	run.ErrorMessage = domain.SanitizeErrorMessage(run.ErrorMessage)
+	if len(run.OutputPayload) > 0 {
+		if sanitized, err := domain.SanitizeJSONObject(run.OutputPayload); err == nil {
+			run.OutputPayload = sanitized
+		}
+	}
 	return run
 }
 
-// ProjectEventsForEvalExport scrubs snapshot-derived args from tool_call_started events
+// ProjectEventsForEvalExport scrubs snapshot-derived args from tool_call_started,
+// trims tool_call_completed receipts to safe eval keys, and scrubs content dumps
 // when exporting to roles without checkpoint-view permissions.
 func ProjectEventsForEvalExport(events []domain.Event, p domain.Principal, tenantID string) []domain.Event {
 	if Authorize(p, ActionViewCheckpoints, tenantID) == nil {
 		return events
 	}
+	safeReceiptKeys := []string{"tool", "ticket_id", "order_id", "idempotency_key", "executed_at"}
 	out := make([]domain.Event, len(events))
 	for i, ev := range events {
 		out[i] = ev
-		if ev.EventType == domain.EventToolCallStarted && len(ev.Payload) > 0 {
-			var obj map[string]any
-			if err := json.Unmarshal(ev.Payload, &obj); err == nil {
-				if _, hasArgs := obj["args"]; hasArgs {
-					obj["args"] = "[REDACTED_FOR_EXPORT]"
-					if b, mErr := json.Marshal(obj); mErr == nil {
-						out[i].Payload = b
+		if len(ev.Payload) == 0 {
+			continue
+		}
+		var obj map[string]any
+		dec := json.NewDecoder(bytes.NewReader(ev.Payload))
+		dec.UseNumber()
+		if err := dec.Decode(&obj); err != nil {
+			continue
+		}
+		changed := false
+		switch ev.EventType {
+		case domain.EventToolCallStarted:
+			if _, hasArgs := obj["args"]; hasArgs {
+				obj["args"] = "[REDACTED_FOR_EXPORT]"
+				changed = true
+			}
+		case domain.EventToolCallCompleted:
+			if rec, ok := obj["receipt"].(map[string]any); ok {
+				filteredRec := make(map[string]any)
+				for _, k := range safeReceiptKeys {
+					if v, exists := rec[k]; exists {
+						filteredRec[k] = v
 					}
+				}
+				obj["receipt"] = filteredRec
+				changed = true
+			}
+		case domain.EventLLMCallCompleted:
+			if _, hasContent := obj["content"]; hasContent {
+				delete(obj, "content")
+				changed = true
+			}
+		}
+		if changed {
+			if b, mErr := json.Marshal(obj); mErr == nil {
+				out[i].Payload = b
+			}
+		}
+	}
+	return out
+}
+
+// ProjectSpansForEvalExport filters Span attributes and error messages for non-checkpoint roles.
+func ProjectSpansForEvalExport(spans []domain.Span, p domain.Principal, tenantID string) []domain.Span {
+	if Authorize(p, ActionViewCheckpoints, tenantID) == nil {
+		return spans
+	}
+	safeAttrKeys := []string{"cost_status", "attempts", "execution_mode", "waiting_approval"}
+	out := make([]domain.Span, len(spans))
+	for i, sp := range spans {
+		out[i] = sp
+		out[i].ErrorMessage = domain.SanitizeErrorMessage(sp.ErrorMessage)
+		if len(sp.Attributes) > 0 {
+			var attrs map[string]any
+			dec := json.NewDecoder(bytes.NewReader(sp.Attributes))
+			dec.UseNumber()
+			if err := dec.Decode(&attrs); err == nil {
+				filtered := make(map[string]any)
+				for _, k := range safeAttrKeys {
+					if v, ok := attrs[k]; ok {
+						filtered[k] = v
+					}
+				}
+				if b, mErr := json.Marshal(filtered); mErr == nil {
+					out[i].Attributes = b
 				}
 			}
 		}
