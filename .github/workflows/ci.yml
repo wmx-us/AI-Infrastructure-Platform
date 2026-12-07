@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  governance:
+    name: Commit & Diff Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whitespace and conflict markers
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}..${{ github.sha }}"
+          elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1..HEAD
+          fi
+
+      - name: Validate commit messages and ADR traceability
+        run: |
+          chmod +x .githooks/commit-msg
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            COMMITS=$(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.sha }}")
+          else
+            COMMITS=$(git rev-list -n 1 "${{ github.sha }}")
+          fi
+          tmp_msg=$(mktemp)
+          trap 'rm -f "$tmp_msg"' EXIT
+          for sha in $COMMITS; do
+            echo "Checking commit $sha..."
+            git log -n 1 --format=%B "$sha" > "$tmp_msg"
+            ./.githooks/commit-msg "$tmp_msg"
+          done
+
+  runtime:
+    name: Go Vet, Race Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: runtime/go.mod
+          cache-dependency-path: runtime/go.sum
+
+      - name: Run go vet (including integration tag)
+        run: go vet -mod=readonly -tags=integration ./...
+
+      - name: Run Go unit tests with race detector
+        run: go test -mod=readonly -count=1 -v -race ./...
+
+      - name: Build runtime binary
+        run: go build -mod=readonly -o /tmp/runtime ./cmd/runtime
+
+  postgres-e2e:
+    name: PostgreSQL 16 Integration & Cross-Stack Smoke
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ai_infra
+          POSTGRES_PASSWORD: ai_infra_dev
+          POSTGRES_DB: ai_infra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ai_infra -d ai_infra"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://ai_infra:ai_infra_dev@127.0.0.1:5432/ai_infra?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: runtime/go.mod
+          cache-dependency-path: runtime/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply migrations to base database
+        working-directory: runtime
+        run: go run -mod=readonly ./cmd/runtime migrate --dir migrations
+
+      - name: Run PostgreSQL 16 integration tests with race detector
+        working-directory: runtime
+        run: go test -mod=readonly -tags=integration -count=1 -v -race ./internal/store/postgres/...
+
+      - name: Cross-stack smoke (Go API/Worker + PG16 + Python Eval parity)
+        run: |
+          (cd runtime && go build -mod=readonly -o /tmp/runtime-ci ./cmd/runtime)
+          (cd runtime && /tmp/runtime-ci serve --addr 127.0.0.1:18080 --task-types demo_echo) >/tmp/runtime-ci.log 2>&1 &
+          SRV_PID=$!
+          trap 'kill $SRV_PID 2>/dev/null || true; rm -f /tmp/runtime-ci /tmp/runtime-ci.log' EXIT
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile, time, urllib.request
+          import sys
+          sys.path.insert(0, "eval/src")
+          from ai_infra_eval.cli import loads_lossless
+
+          base = "http://127.0.0.1:18080"
+          hdrs = {"Content-Type": "application/json", "X-Tenant-ID": "ci-tenant", "X-Role": "admin", "X-Subject": "ci"}
+
+          def call(path, method="GET", body=None, role="admin"):
+              h = dict(hdrs, **{"X-Role": role})
+              req = urllib.request.Request(f"{base}{path}", data=(None if body is None else json.dumps(body).encode()), method=method, headers=h)
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return loads_lossless(r.read().decode())
+
+          for _ in range(50):
+              try:
+                  if call("/v1/healthz")["status"] == "ok":
+                      break
+              except Exception:
+                  time.sleep(0.2)
+          else:
+              raise RuntimeError("runtime /v1/healthz did not become ready")
+
+          r1 = call("/v1/runs", "POST", {"task_type": "demo_echo", "model_id": "gpt-4.1-mini", "prompt_version": "v1", "pricing_version": "2026-12", "idempotency_key": "ci-1", "input_payload": {"order_id": 9007199254740993}})["run"]
+          for _ in range(50):
+              d1 = call(f"/v1/runs/{r1['ID']}")
+              if d1["run"]["Status"] == "completed":
+                  break
+              time.sleep(0.15)
+          assert d1["run"]["OutputPayload"]["order_id"] == 9007199254740993
+
+          ck_tool = next(c["ID"] for c in d1["checkpoints"] if c["StepName"] == "tool_step")
+          r2 = call(f"/v1/runs/{r1['ID']}/fork", "POST", {"checkpoint_id": ck_tool, "fork_side_effect_mode": "new_operation", "idempotency_key": "ci-2"})["run"]
+          for _ in range(50):
+              d2 = call(f"/v1/runs/{r2['ID']}")
+              if d2["run"]["Status"] == "completed":
+                  break
+              time.sleep(0.15)
+
+          diff = call(f"/v1/runs/{r1['ID']}/diff?compare_to={r2['ID']}")
+          assert diff["mode"] == "fork_aligned" and diff["delta_post_fork"]["cost_micros"] == 0, diff
+          exp1 = call(f"/v1/runs/{r1['ID']}/eval-export", role="eval_exporter")
+          exp2 = call(f"/v1/runs/{r2['ID']}/eval-export", role="eval_exporter")
+
+          with tempfile.TemporaryDirectory() as td:
+              ds_p, b_p, c_p = os.path.join(td, "ds.json"), os.path.join(td, "b.json"), os.path.join(td, "c.json")
+              with open(ds_p, "w") as f:
+                  json.dump({"dataset_version": "2026-12-v1", "cases": [{"case_id": "case-035", "category": "security_and_fork", "input": {"check": "eval_export_sanitized"}, "expected_status": "completed", "required_keys": ["summary"], "exact_int_checks": {}, "forbidden_substrings": ["Bearer ", "sk-"], "judge_rubric": "ok"}]}, f)
+              with open(b_p, "w") as f:
+                  json.dump([exp1], f)
+              with open(c_p, "w") as f:
+                  json.dump([exp2], f)
+              env = dict(os.environ, PYTHONPATH="eval/src")
+              out = subprocess.check_output(["python3", "-m", "ai_infra_eval.cli", "--dataset", ds_p, "--base-samples", b_p, "--compare-samples", c_p, "--mode", "fork_aligned"], env=env, text=True)
+              rep = loads_lossless(out)
+              assert rep["summary_payload"]["delta_total_cost_micros"] == 0
+              assert rep["summary_payload"]["effective_total_cost_micros"] == diff["effective_total"]["cost_micros"]
+          print("Cross-stack CI smoke passed!")
+          PY
+
+  console:
+    name: Console Precision Tests, Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run precision and API client tests
+        run: node --test tests/precision.test.mjs
+
+      - name: Typecheck and build Vite bundle
+        run: npm run typecheck && npm run build
+
+  eval:
+    name: Python Eval Pipeline Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: eval
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python unittest suite
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify CLI entrypoint
+        env:
+          PYTHONPATH: src
+        run: python -m ai_infra_eval.cli --help >/dev/null
