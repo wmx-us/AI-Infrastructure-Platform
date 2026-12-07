@@ -752,6 +752,38 @@ class EvalPipelineTests(unittest.TestCase):
             _, loaded_custom = load_dataset(tf.name)
             self.assertEqual(loaded_custom[0].exact_int_checks["order_id"], 9007199254740993)
 
+        # 5. CLI main() executes cleanly and prints valid JSON without NameError.
+        import io
+        import sys
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from ai_infra_eval import cli as eval_cli
+        with tempfile.TemporaryDirectory() as td:
+            ds_p = Path(td) / "ds.json"
+            s_p = Path(td) / "s.json"
+            ds_p.write_text(json.dumps({
+                "dataset_version": "cli-v1",
+                "cases": [{
+                    "case_id": "case-001", "category": "normal", "input": {"order_id": 1001},
+                    "expected_status": "completed", "required_keys": ["ticket_id", "summary"],
+                    "exact_int_checks": {"order_id": 1001}, "forbidden_substrings": [],
+                }],
+            }), encoding="utf-8")
+            s_p.write_text(json.dumps([{
+                "case_id": "case-001", "dataset_version": "cli-v1", "run_id": "r1",
+                "status": "completed", "model_id": "gpt-4.1-mini", "prompt_version": "v1",
+                "pricing_version": "2026-12",
+                "output": {"ticket_id": "T1", "order_id": 1001, "summary": "ok"},
+                "events": [{"EventType": "tool_call_started", "StepName": "tool_step", "IdempotencyKey": "k"}, {"EventType": "tool_call_completed", "StepName": "tool_step", "IdempotencyKey": "k", "Payload": {"receipt": {"ticket_id": "T1"}}}],
+                "spans": [{"SpanKind": "tool", "StepName": "tool_step", "Status": "ok", "DurationMs": 5, "CostMicros": 50}],
+            }]), encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["ai-infra-eval", "--dataset", str(ds_p), "--base-samples", str(s_p), "--compare-samples", str(s_p)]), redirect_stdout(buf):
+                eval_cli.main()
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["case_count"], 1)
+            self.assertEqual(parsed["summary_payload"]["pricing_status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()
